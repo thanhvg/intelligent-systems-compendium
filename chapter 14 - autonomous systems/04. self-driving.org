@@ -1,0 +1,641 @@
+* Self-Driving Cars
+:PROPERTIES:
+:CUSTOM_ID: self-driving-cars
+:END:
+/Self-driving cars are the most commercially advanced autonomous systems, integrating perception, prediction, planning, and control into a single vehicle. This file covers the autonomous driving stack, HD maps, motion prediction, planning, end-to-end and VLM-assisted driving (UniAD, VAD, Hydra-MDP), generative world-model closed-loop simulation, safety standards, and levels of autonomy./
+
+- Self-driving cars are arguably the hardest robotics problem being attempted at scale. Unlike a factory robot that operates in a controlled environment, a self-driving car must handle an open world: unpredictable human drivers, pedestrians who jaywalk, construction zones that appear overnight, and weather that changes by the minute.
+
+- The stakes are also uniquely high. A self-driving car operates at highway speeds among vulnerable road users. The error tolerance is near zero for safety-critical failures.
+
+** The Autonomous Driving Stack
+:PROPERTIES:
+:CUSTOM_ID: the-autonomous-driving-stack
+:END:
+- The classical self-driving architecture is a *modular pipeline* with four stages, each feeding into the next:
+
+\[\text{Perception} \to \text{Prediction} \to \text{Planning} \to \text{Control}\]
+
+[[../images/autonomous_driving_stack.svg]]
+
+- *Perception* (covered in file 1 of this chapter) processes raw sensor data into a structured scene representation: detected objects with 3D positions, velocities, and class labels; lane markings; traffic lights; drivable surface boundaries.
+
+- *Prediction* forecasts how other agents (vehicles, pedestrians, cyclists) will move in the future. Given the current state of the scene, the prediction module outputs trajectories for each agent over a time horizon (typically 3-8 seconds into the future).
+
+- *Planning* decides what the ego vehicle should do: which path to follow, when to change lanes, when to yield, when to accelerate or brake. It takes the predicted scene and produces a trajectory for the ego vehicle that is safe, comfortable, and makes progress towards the destination.
+
+- *Control* converts the planned trajectory into actuator commands: steering angle, throttle, and brake. This is the lowest level, translating the abstract trajectory into physical motion.
+
+- The modular design has clear engineering advantages: each module can be developed, tested, and improved independently. But it also has weaknesses: errors propagate downstream (a missed detection is invisible to the planner), and information is lost at each interface (the planner sees bounding boxes, not the rich sensor data that produced them).
+
+** HD Maps
+:PROPERTIES:
+:CUSTOM_ID: hd-maps
+:END:
+- *High-Definition (HD) maps* are detailed, centimetre-accurate digital maps that encode the road structure: lane boundaries, lane connectivity (which lane connects to which at an intersection), traffic sign positions, speed limits, crosswalk locations, and road surface elevation.
+
+- HD maps provide a strong prior for the driving task. The perception module does not need to discover lane boundaries from scratch every frame; it just needs to localise the vehicle within the map and verify that reality matches the stored structure. This dramatically simplifies planning.
+
+- Building HD maps requires specialised survey vehicles equipped with high-end LiDAR, cameras, and RTK-GPS. The maps must be maintained and updated as roads change. This is expensive and does not scale easily to every road on Earth.
+
+- *Mapless driving* (also called "online mapping") aims to eliminate the dependency on pre-built HD maps. Instead, the vehicle constructs a local map in real-time from its sensors. Models like *MapTR* and *MapTRv2* use transformer architectures to predict vectorised map elements (lane centrelines, road boundaries, pedestrian crossings) directly from camera images, outputting polylines as ordered point sequences.
+
+- The mapless approach trades map accuracy for scalability: any road the car can drive on, it can map. But it requires the perception system to be robust enough to detect all relevant road structure in real-time, including in complex intersections, highway ramps, and construction zones.
+
+- In practice, many systems use a hybrid approach: a lightweight map with coarse road topology (from existing map providers), enriched in real-time by the vehicle's sensors.
+
+** Motion Prediction
+:PROPERTIES:
+:CUSTOM_ID: motion-prediction
+:END:
+- Predicting where other road users will go is one of the hardest subproblems in self-driving. Humans are unpredictable, intentions are hidden, and the space of possible futures branches rapidly.
+
+- The input to a prediction model is the *scene context*: the positions and velocities of all detected agents over the recent past (typically 1-2 seconds of history), plus static context (lane geometry, traffic signals, road boundaries).
+
+- The output is a set of *predicted trajectories* for each agent, typically covering 3-8 seconds into the future. Since the future is uncertain, good prediction models output multiple possible trajectories with associated probabilities, not a single point estimate.
+
+- *Trajectory forecasting* as a regression problem: predict the future \((x, y)\) coordinates of each agent at discrete future timesteps. The loss is typically the minimum average displacement error (minADE) over the \(K\) predicted trajectories:
+
+\[\text{minADE}_K = \min_{k \in \{1, \ldots, K\}} \frac{1}{T} \sum_{t=1}^{T} \| \hat{\mathbf{p}}_t^{(k)} - \mathbf{p}_t \|_2\]
+
+- This is a "best of \(K\)" metric: the model gets credit if any of its \(K\) predictions is close to the ground truth. This encourages diverse, multimodal predictions.
+
+- *Social forces* model pedestrian behaviour as a dynamical system where each person experiences attractive forces (towards their goal) and repulsive forces (away from other pedestrians and obstacles). The acceleration of person \(i\) is:
+
+\[\mathbf{a}_i = \frac{\mathbf{v}_i^{\text{desired}} - \mathbf{v}_i}{\tau} + \sum_{j \neq i} \mathbf{f}_{ij}^{\text{repulsive}} + \sum_{\text{walls}} \mathbf{f}_{\text{wall}}\]
+
+- This is a system of differential equations similar to the robot dynamics equation from file 2 of this chapter. The model is elegant but relies on hand-tuned force parameters and struggles with complex multi-agent interactions.
+
+- *Graph Neural Networks (GNNs)* for prediction model the scene as a graph: each agent is a node, and edges represent spatial relationships (proximity, lane sharing). Message passing between nodes captures interactions: "this car is yielding to that pedestrian" or "these two vehicles are merging into the same lane."
+
+- Modern prediction architectures (e.g., *MTR*, *QCNet*) use transformer-based models that jointly reason about agent history, map context, and agent-agent interactions. Agents attend to relevant map features (their current lane, upcoming intersections) and to other agents (the car in front, the pedestrian at the crosswalk) via cross-attention. The output is a set of trajectory hypotheses generated autoregressively or via a mixture model.
+
+- *Goal-conditioned prediction* first predicts where an agent is likely to go (a set of candidate goal points, like lane endpoints or intersection exits), then predicts the trajectory to reach each goal. This decomposes the problem into "where" (discrete, manageable) and "how" (continuous path given the goal), making the multimodal prediction problem more tractable.
+
+** Planning
+:PROPERTIES:
+:CUSTOM_ID: planning
+:END:
+- Given the predicted scene, the planner must produce a trajectory for the ego vehicle. This is a constrained optimisation problem: find a trajectory that is safe, comfortable, efficient, and legal.
+
+- *Rule-based planners* encode driving behaviour as a set of if-then rules: "if a pedestrian is in the crosswalk, yield," "if the gap to the vehicle ahead is less than 2 seconds, do not change lanes," "if approaching a red light, decelerate to stop at the stop line." These rules are interpretable and auditable, but they become unwieldy for complex scenarios (thousands of rules, many edge cases, interactions between rules).
+
+- *Optimisation-based planners* formulate driving as trajectory optimisation. The ego trajectory is parameterised (e.g., as a sequence of \((x, y, \theta, v)\) states at future timesteps) and an objective function is minimised:
+
+\[\min_{\boldsymbol{\xi}} \underbrace{w_1 \cdot J_{\text{progress}}(\boldsymbol{\xi})}_{\text{get to destination}} + \underbrace{w_2 \cdot J_{\text{comfort}}(\boldsymbol{\xi})}_{\text{smooth ride}} + \underbrace{w_3 \cdot J_{\text{safety}}(\boldsymbol{\xi})}_{\text{avoid collisions}}\]
+
+\[\text{subject to: } \text{kinematic constraints, speed limits, lane boundaries}\]
+
+- The progress term penalises deviations from the desired route. The comfort term penalises high lateral acceleration, jerk (derivative of acceleration), and abrupt steering, because passengers feel these. The safety term penalises proximity to other agents, using predicted trajectories to evaluate collision risk.
+
+- This is constrained optimisation (chapter 3): minimise a cost function subject to inequality constraints. The weights \(w_1, w_2, w_3\) trade off competing objectives (aggressive driving is faster but less comfortable and less safe).
+
+- *Learning-based planners* use neural networks trained on human driving data to generate trajectories. The model observes the scene and directly outputs a planned trajectory, learning the complex trade-offs implicitly from examples of expert human driving.
+
+- The advantage is that human driving behaviour is captured holistically, including the subtle, hard-to-formalise aspects: how aggressively to merge, when to nudge forward at an intersection, how much space to give a cyclist. The disadvantage is the same distribution shift problem from imitation learning (file 2): the model may behave unpredictably in situations not well-represented in training data.
+
+** End-to-End Driving
+:PROPERTIES:
+:CUSTOM_ID: end-to-end-driving
+:END:
+- *End-to-end driving* removes the modular boundaries entirely. A single neural network takes raw sensor inputs (camera images, LiDAR point clouds) and directly outputs driving commands (steering, throttle, brake) or a planned trajectory. No separate perception, prediction, or planning modules.
+
+- The appeal is that the entire system is jointly optimised for the final task (safe driving), so no information is lost at module boundaries. The perception module learns to extract exactly the features the planner needs, rather than generic object detections that may not capture task-relevant details.
+
+- *UniAD* (Unified Autonomous Driving) is a landmark end-to-end architecture. It processes multi-camera images through a BEV encoder, then applies a cascade of transformer-based modules: tracking, online mapping, motion prediction, occupancy prediction, and planning. While it has internal modules, they are all differentiable and trained jointly end-to-end, with the planning loss backpropagating through the entire network.
+
+- The planning module in UniAD generates future ego-vehicle waypoints by attending to the predicted BEV features, predicted agent trajectories, and predicted occupancy. This is the multivariate chain rule (chapter 3) in action: gradients flow from the planning loss all the way back to the image encoder, telling the perception features how to be more useful for planning.
+
+- *VAD* (Vectorised Autonomous Driving, Jiang et al., 2023) streamlines UniAD's dense rasterised BEV occupancy grids by representing the entire driving scene as compact *geometric vectors* (agent motion polylines and vectorised lane maps). Operating in sparse vector space slashes inference latency dramatically while making it straightforward to apply explicit geometric planning regularisers that keep planned trajectories clear of kerbs, lane boundaries, and neighbouring vehicles.
+
+- Pure single-trajectory imitation learning still suffers from two deep flaws in driving. First, driving is inherently *multimodal* (at a merge or junction, yielding and accelerating smoothly ahead can both be valid, whereas averaging them is unsafe). Second, imitating human logs alone optimises open-loop waypoint similarity rather than closed-loop safety and traffic-rule compliance. *Hydra-MDP* (and *Hydra-MDP++*, Li et al., 2024 and 2025) solves both problems through *multi-trajectory scoring and multi-target distillation*. Given a fixed vocabulary of candidate ego trajectories, a multi-head Transformer decoder predicts distinct scores for every candidate along complementary closed-loop criteria (such as collision avoidance, drivable-area compliance, traffic-light obedience, route progress, and passenger comfort), distilled simultaneously from human driving logs and rule-based closed-loop expert teachers. Selecting the trajectory with the highest composite score yields strong reactive performance on modern closed-loop planning benchmarks such as *NAVSIM*.
+
+- *VLM-assisted end-to-end driving* brings internet-scale semantic reasoning into the vehicle stack, mirroring the System 1 and System 2 split in humanoid robotics (file 03 of this chapter). Architectures such as *DriveVLM* and dual-system autonomous driving stacks pair a fast, real-time end-to-end planner (handling routine lane keeping, car following, and reactive obstacle avoidance at high frequency) with a slower *Vision-Language Model* that reasons over rare *long-tail scenarios*, such as interpreting a traffic officer waving cars around an accident, reading a temporary handwritten diversion sign, or understanding an unusual construction zone before passing high-level meta-actions and waypoints down to the fast controller.
+
+- The tension in end-to-end driving remains *interpretability*. A modular system can report that it detected a pedestrian at specific coordinates and predicted a crossing path, making failures straightforward to audit. A monolithic network that maps pixels directly to steering angles is harder to diagnose, which is why modern production stacks favour structured intermediate heads (as in UniAD, VAD, and Hydra-MDP) paired with explicit safety envelopes.
+
+** World Models for Driving
+:PROPERTIES:
+:CUSTOM_ID: world-models-for-driving
+:END:
+- A *world model* learns to predict the future state of the driving scene given the current state and the ego vehicle's actions: \(p(s_{t+1} \mid s_t, a_t)\) (as introduced in chapter 13). In driving, this means generating realistic future frames or BEV layouts: "if I accelerate and steer left, the scene will look like this in 3 seconds."
+
+- World models offer two powerful capabilities for self-driving:
+
+  - *Imagination-based planning*: instead of committing to an action and seeing what happens, the planner can "imagine" multiple candidate trajectories by rolling them out through the world model, evaluate each one for safety and comfort, and pick the best. This is model-based RL (covered in file 2 of this chapter) applied to driving.
+
+  - *Learned simulation*: a world model trained on real driving data is effectively a data-driven simulator. It generates realistic scenarios (including rare edge cases) without the manual effort of building a hand-crafted simulator. Crucially, it captures the statistical patterns of real driving: how other drivers actually behave, how lighting changes, how rain affects visibility.
+
+- *GAIA-1* and *GAIA-2* (Wayve), alongside open controllable driving world models such as *Vista* and *NVIDIA Cosmos*, generate photorealistic, spatially consistent multi-camera driving video conditioned on ego-vehicle actions, bounding-box layouts, and natural-language weather or traffic prompts. The models internalise rich physical and social priors directly from fleet video, generating vehicles that respect right of way, pedestrians walking along pavements, and reflections on wet tarmac without hand-coded graphics engines.
+
+- *DriveDreamer* and *GenAD* take a complementary approach by predicting future scenes in compact BEV or structured latent space rather than raw pixels (similar to how DreamerV3 in robotics predicts in latent space, as discussed in file 02). Predicting future agent layouts, lane geometry, and free space directly feeds downstream planning with far lower compute cost than rendering full high-definition surround video.
+
+- *World-model closed-loop simulation* has emerged as the crucial bridge for validating end-to-end planners against *rare safety-critical corner cases*. Real-world test fleets must accumulate millions of mundane motorway miles just to encounter a handful of genuine near-misses. Starting from a recorded driving clip, a generative world model lets engineers alter the scene (injecting heavy fog, an occluded cyclist darting out from behind a parked van, or an oncoming car drifting across the centre line) and roll out the ego vehicle's actual end-to-end policy in closed loop. Because the world model renders realistic multi-camera sensor observations in direct response to every steering and braking choice, engineers can test counterfactual behaviour safely at scale without putting anyone at risk on public roads.
+
+- The connection to the *JEPA* framework (chapter 13) is natural here. Driving world models do not need to predict pixel-perfect futures (exact RGB values of every pixel). They need to predict the aspects that matter for planning: where are the agents, how fast are they moving, where is free space. Embedding-space prediction (JEPA-style) captures these semantically meaningful properties without wasting capacity on irrelevant visual details like exact cloud textures.
+
+- The main challenge is *long-horizon fidelity*. World models accumulate errors over time: a small mistake in frame 2 shifts all subsequent frames. For driving, a 3-second prediction horizon is useful for tactical decisions (should I merge now?), but a 30-second horizon (needed for strategic decisions like route planning) remains unreliable. Current work mitigates this with re-anchoring (periodically resetting the model with real observations) and uncertainty estimation (flagging when predictions become unreliable).
+
+** Simulation
+:PROPERTIES:
+:CUSTOM_ID: simulation
+:END:
+- Testing a self-driving car by driving on real roads is necessary but insufficient. Dangerous scenarios (near-collisions, edge cases) are rare, so testing by miles driven is inefficient. A car would need to drive hundreds of millions of miles to statistically demonstrate safety, which is infeasible.
+
+- *Simulation* provides unlimited, controllable, and safe testing. Scenarios that are rare in the real world (a child running into the road, a tyre blowout, a sudden obstacle) can be tested millions of times in simulation.
+
+- *CARLA* is an open-source driving simulator built on Unreal Engine. It provides realistic urban environments, dynamic weather, traffic agents, and sensor simulation (cameras, LiDAR, radar). Researchers use CARLA for training RL-based driving agents and evaluating perception algorithms.
+
+- *nuPlan* (Motional) is a closed-loop planning benchmark. Unlike open-loop evaluation (replay logged data and compare the planner's output to the human driver's actual trajectory), closed-loop evaluation lets the planner's decisions affect the simulation: if the planner decides to change lanes, the simulation evolves accordingly. This tests reactive behaviour, not just trajectory similarity.
+
+[[../images/open_vs_closed_loop.svg]]
+
+- The distinction between *open-loop* and *closed-loop* evaluation is critical:
+
+  - Open-loop: replay a recorded scenario, compute how similar the model's output is to the human driver's actions. This is easy to set up but misleading: a model that always predicts "go straight" might have low error on highways but would crash at the first turn.
+
+  - Closed-loop: the model's actions change the simulation state, and the simulation evolves in response. This tests the model's ability to recover from its own mistakes and react to dynamic situations. It is much more expensive but far more meaningful.
+
+- *Scenario generation* creates test cases that stress the system. Adversarial scenarios (a vehicle suddenly braking, a pedestrian hidden behind a parked car) are generated by optimising for situations where the self-driving system performs worst. This is related to adversarial training in ML (chapter 6): finding the inputs that maximise the loss.
+
+** Safety
+:PROPERTIES:
+:CUSTOM_ID: safety
+:END:
+- Safety in self-driving is governed by engineering standards, not just ML metrics.
+
+- *ISO 26262* (Functional Safety) is the automotive standard for safety-critical electronic systems. It defines *Automotive Safety Integrity Levels (ASILs)* from A (lowest) to D (highest), based on the severity, exposure, and controllability of potential hazards. A self-driving system's perception and planning components are typically ASIL-D, the highest level, requiring extensive verification, redundancy, and fail-safe design.
+
+- *SOTIF* (Safety of the Intended Functionality, ISO 21448) addresses a different class of hazards: not hardware failures (which ISO 26262 covers), but situations where the system works as designed but still produces an unsafe outcome. A perception model that misclassifies a white truck as sky (a real incident) is a SOTIF issue: the hardware works fine, but the algorithm's limitation causes a hazard.
+
+- The *Operational Design Domain (ODD)* defines the conditions under which the self-driving system is designed to operate: specific geographic areas, road types (highway only, urban, both), weather conditions (no heavy snow), speed ranges, and time of day. Operating outside the ODD is not permitted: if the system cannot handle snow, it must not drive in snow.
+
+- *Fail-safe* vs *fail-operational* design:
+
+  - Fail-safe: when a fault is detected, the system transitions to a safe state (e.g., pulls over and stops). This is the minimum requirement.
+  - Fail-operational: the system continues to operate safely despite the fault, using redundant components. A self-driving car with redundant steering, braking, and compute can survive a single component failure and still drive to a safe location.
+
+- *Redundancy* is fundamental. Critical perception sensors are duplicated: multiple cameras covering overlapping fields of view, both LiDAR and radar providing independent depth measurements, dual compute platforms running the same software. If any single component fails, the others provide sufficient information to drive safely.
+
+** Levels of Autonomy
+:PROPERTIES:
+:CUSTOM_ID: levels-of-autonomy
+:END:
+[[../images/sae_autonomy_levels.svg]]
+
+- The *SAE J3016* standard defines six levels of driving automation, from 0 (no automation) to 5 (full automation):
+
+  - *Level 0 (No Automation)*: the human does everything. The system may provide warnings (lane departure alert) but does not control the vehicle.
+
+  - *Level 1 (Driver Assistance)*: the system controls either steering or speed, but not both. Adaptive cruise control (maintains speed and following distance) or lane keeping assist (keeps the car centred in the lane) are Level 1.
+
+  - *Level 2 (Partial Automation)*: the system controls both steering and speed simultaneously, but the human must monitor at all times and be ready to take over. Tesla Autopilot, GM Super Cruise, and most current "self-driving" features are Level 2. The human is still the responsible driver.
+
+  - *Level 3 (Conditional Automation)*: the system drives and monitors the environment, but only in specific conditions (the ODD). The human can disengage but must be ready to take over when the system requests it (with a time buffer, typically 10+ seconds). Mercedes Drive Pilot (on certain highways, below 60 km/h) is the first certified Level 3 system.
+
+  - *Level 4 (High Automation)*: the system drives and handles all situations within its ODD, with no human intervention needed. If it encounters a situation outside its ODD, it can safely stop itself. Waymo's robotaxi service operates at Level 4 in specific geographic areas.
+
+  - *Level 5 (Full Automation)*: the system drives everywhere a human can, in all conditions. No steering wheel or pedals needed. This does not exist yet.
+
+- The critical distinction is *who is responsible for safety*. At Levels 0-2, the human is responsible. At Levels 3-5, the system is responsible (within its ODD). This has profound legal, insurance, and ethical implications.
+
+- The current industry state is a mix of Level 2 (widely deployed), Level 3 (beginning deployment), and Level 4 (limited geographic deployment). Level 5 remains a long-term research goal.
+
+** Coding Tasks (use CoLab or notebook)
+:PROPERTIES:
+:CUSTOM_ID: coding-tasks-use-colab-or-notebook
+:END:
+1. Implement a simple trajectory optimisation planner. Given a start position, goal, and an obstacle, find the smoothest collision-free path using gradient descent.
+
+   *PyTorch*
+
+   #+begin_src python
+   import math
+   import torch
+   import matplotlib.pyplot as plt
+
+   # Trajectory: N waypoints, each (x, y)
+   N = 20
+   start = torch.tensor([0.0, 0.0])
+   goal = torch.tensor([10.0, 0.0])
+   obstacle = torch.tensor([5.0, 0.0])
+   obs_radius = 1.5
+
+   # Initialise: straight line from start to goal
+   t = torch.linspace(0.0, 1.0, N).unsqueeze(1)
+   waypoints_init = start * (1.0 - t) + goal * t
+
+   def cost(waypoints):
+       wp = torch.cat([start.unsqueeze(0), waypoints, goal.unsqueeze(0)], dim=0)
+
+       # Smoothness: penalise acceleration (second differences)
+       accel = wp[2:] - 2 * wp[1:-1] + wp[:-2]
+       smooth_cost = torch.sum(accel ** 2)
+
+       # Obstacle avoidance: penalise proximity
+       dists = torch.linalg.norm(wp - obstacle, dim=1)
+       collision_cost = torch.sum(torch.clamp(obs_radius + 0.5 - dists, min=0.0) ** 2)
+
+       return 10 * smooth_cost + 100 * collision_cost
+
+   # Optimise the interior waypoints
+   waypoints = waypoints_init[1:-1].clone().detach().requires_grad_(True)
+   lr = 0.01
+   for _ in range(500):
+       loss = cost(waypoints)
+       loss.backward()
+       with torch.no_grad():
+           waypoints -= lr * waypoints.grad
+           waypoints.grad.zero_()
+
+   # Plot
+   full_path = torch.cat([start.unsqueeze(0), waypoints.detach(), goal.unsqueeze(0)], dim=0)
+   theta = torch.linspace(0, 2 * math.pi, 100)
+
+   plt.figure(figsize=(10, 4))
+   plt.plot(full_path[:, 0].numpy(), full_path[:, 1].numpy(), "b.-", label="Optimised path")
+   plt.plot(waypoints_init[:, 0].numpy(), waypoints_init[:, 1].numpy(), "r--", alpha=0.5, label="Initial (straight)")
+   plt.fill((obstacle[0] + obs_radius * torch.cos(theta)).numpy(),
+            (obstacle[1] + obs_radius * torch.sin(theta)).numpy(), alpha=0.3, color="red", label="Obstacle")
+   plt.plot(start[0].item(), start[1].item(), "go", markersize=10)
+   plt.plot(goal[0].item(), goal[1].item(), "g*", markersize=15)
+   plt.legend(); plt.axis("equal"); plt.grid(True)
+   plt.title("Trajectory Optimisation: Smooth Collision-Free Path")
+   plt.show()
+   #+end_src
+
+   *JAX*
+
+   #+begin_src python
+   import jax
+   import jax.numpy as jnp
+   import matplotlib.pyplot as plt
+
+   # Trajectory: N waypoints, each (x, y)
+   N = 20
+   start = jnp.array([0.0, 0.0])
+   goal = jnp.array([10.0, 0.0])
+   obstacle = jnp.array([5.0, 0.0])
+   obs_radius = 1.5
+
+   # Initialise: straight line from start to goal
+   waypoints_init = jnp.linspace(start, goal, N)
+
+   def cost(waypoints):
+       wp = jnp.concatenate([start[None], waypoints, goal[None]], axis=0)
+
+       # Smoothness: penalise acceleration (second differences)
+       accel = wp[2:] - 2 * wp[1:-1] + wp[:-2]
+       smooth_cost = jnp.sum(accel ** 2)
+
+       # Obstacle avoidance: penalise proximity
+       dists = jnp.linalg.norm(wp - obstacle, axis=1)
+       collision_cost = jnp.sum(jnp.maximum(0, obs_radius + 0.5 - dists) ** 2)
+
+       return 10 * smooth_cost + 100 * collision_cost
+
+   grad_cost = jax.grad(cost)
+
+   # Optimise the interior waypoints
+   waypoints = waypoints_init[1:-1]
+   lr = 0.01
+   for _ in range(500):
+       g = grad_cost(waypoints)
+       waypoints = waypoints - lr * g
+
+   # Plot
+   full_path = jnp.concatenate([start[None], waypoints, goal[None]], axis=0)
+   theta = jnp.linspace(0, 2 * jnp.pi, 100)
+
+   plt.figure(figsize=(10, 4))
+   plt.plot(full_path[:, 0], full_path[:, 1], "b.-", label="Optimised path")
+   plt.plot(waypoints_init[:, 0], waypoints_init[:, 1], "r--", alpha=0.5, label="Initial (straight)")
+   plt.fill(obstacle[0] + obs_radius * jnp.cos(theta),
+            obstacle[1] + obs_radius * jnp.sin(theta), alpha=0.3, color="red", label="Obstacle")
+   plt.plot(*start, "go", markersize=10); plt.plot(*goal, "g*", markersize=15)
+   plt.legend(); plt.axis("equal"); plt.grid(True)
+   plt.title("Trajectory Optimisation: Smooth Collision-Free Path")
+   plt.show()
+   #+end_src
+
+   *Jacobi (Rust)*
+
+   #+begin_src rust
+   use jacobi::prelude::*;
+   use jacobi::io::plot::Figure;
+
+   fn cost(waypoints: &Tensor, start: &Tensor, goal: &Tensor, obstacle: &Tensor, obs_radius: f64) -> Tensor {
+       let wp = Tensor::concat(&[&start.unsqueeze(0), waypoints, &goal.unsqueeze(0)], 0);
+       let n = wp.shape()[0];
+
+       // Smoothness: penalise acceleration (second differences)
+       let accel = wp.slice_axis(0, 2, n) - wp.slice_axis(0, 1, n - 1) * 2.0 + wp.slice_axis(0, 0, n - 2);
+       let smooth_cost = accel.powf(2.0).sum();
+
+       // Obstacle avoidance: penalise proximity (add tiny eps for finite grad at 0)
+       let diff = &wp - &obstacle.unsqueeze(0);
+       let dists = (diff.powf(2.0).sum_axis(1) + 1e-6).sqrt();
+       let collision_cost = ((obs_radius + 0.5) - &dists).max_scalar(0.0).powf(2.0).sum();
+
+       smooth_cost * 10.0 + collision_cost * 100.0
+   }
+
+   fn main() -> Result<()> {
+       let n = 20usize;
+       let start = Tensor::from_f32(&[0.0, 0.0], &[2]);
+       let goal = Tensor::from_f32(&[10.0, 0.0], &[2]);
+       let obstacle = Tensor::from_f32(&[5.0, 0.0], &[2]);
+       let obs_radius = 1.5;
+
+       let s = Tensor::linspace(0.0, 1.0, n).unsqueeze(1);
+       let waypoints_init = start.unsqueeze(0) * (1.0 - &s) + goal.unsqueeze(0) * &s;
+       let mut waypoints = waypoints_init.slice_axis(0, 1, n - 1);
+
+       let (start_c, goal_c, obs_c) = (start.clone(), goal.clone(), obstacle.clone());
+       let step_fn = jit(move |wp: Tensor| {
+           let g = grad(|w| cost(&w, &start_c, &goal_c, &obs_c, obs_radius), &wp);
+           &wp - &g * 0.01
+       });
+
+       for _ in 0..500 {
+           waypoints = step_fn.call(waypoints)?;
+       }
+
+       let full_path = Tensor::concat(&[&start.unsqueeze(0), &waypoints, &goal.unsqueeze(0)], 0);
+       println!("Final trajectory cost: {:.4}", cost(&waypoints, &start, &goal, &obstacle, obs_radius).item()?);
+
+       Figure::new()
+           .title("Trajectory Optimisation: Smooth Collision-Free Path")
+           .plot(
+               &full_path.slice_axis(1, 0, 1).squeeze(1),
+               &full_path.slice_axis(1, 1, 2).squeeze(1),
+               Some("Optimised path"),
+           )?
+           .plot(
+               &waypoints_init.slice_axis(1, 0, 1).squeeze(1),
+               &waypoints_init.slice_axis(1, 1, 2).squeeze(1),
+               Some("Initial (straight)"),
+           )?
+           .save_svg("trajectory_optimisation.svg")?;
+       Ok(())
+   }
+   #+end_src
+
+2. Simulate a constant-velocity motion prediction model and compare with ground truth for a turning vehicle.
+
+   *PyTorch*
+
+   #+begin_src python
+   import torch
+   import matplotlib.pyplot as plt
+
+   # Ground truth: vehicle turning right
+   dt = 0.1
+   T = 40       # 4 seconds
+   v = 10.0     # m/s
+   omega = 0.3  # rad/s (turning rate)
+
+   # True trajectory (constant turn rate)
+   t = torch.arange(T, dtype=torch.float32) * dt
+   theta = omega * t
+   gt_x = (v / omega) * torch.sin(theta)
+   gt_y = (v / omega) * (1 - torch.cos(theta))
+
+   # Constant velocity prediction from t=0
+   # Assumes the car continues straight at its current heading
+   obs_steps = 10  # observe first 1 second
+   vx0 = v * torch.cos(theta[obs_steps - 1])
+   vy0 = v * torch.sin(theta[obs_steps - 1])
+   pred_t = torch.arange(T - obs_steps, dtype=torch.float32) * dt
+   pred_x = gt_x[obs_steps - 1] + vx0 * pred_t
+   pred_y = gt_y[obs_steps - 1] + vy0 * pred_t
+
+   plt.figure(figsize=(8, 6))
+   plt.plot(gt_x[:obs_steps].numpy(), gt_y[:obs_steps].numpy(), "ko-", label="Observed")
+   plt.plot(gt_x[obs_steps:].numpy(), gt_y[obs_steps:].numpy(), "g-", linewidth=2, label="True future")
+   plt.plot(pred_x.numpy(), pred_y.numpy(), "r--", linewidth=2, label="Constant velocity prediction")
+   plt.legend(); plt.axis("equal"); plt.grid(True)
+   plt.xlabel("x (m)"); plt.ylabel("y (m)")
+   plt.title("Constant Velocity Prediction vs Turning Vehicle")
+   plt.show()
+   #+end_src
+
+   *JAX*
+
+   #+begin_src python
+   import jax.numpy as jnp
+   import matplotlib.pyplot as plt
+
+   # Ground truth: vehicle turning right
+   dt = 0.1
+   T = 40  # 4 seconds
+   v = 10.0  # m/s
+   omega = 0.3  # rad/s (turning rate)
+
+   # True trajectory (constant turn rate)
+   t = jnp.arange(T) * dt
+   theta = omega * t
+   gt_x = (v / omega) * jnp.sin(theta)
+   gt_y = (v / omega) * (1 - jnp.cos(theta))
+
+   # Constant velocity prediction from t=0
+   # Assumes the car continues straight at its current heading
+   obs_steps = 10  # observe first 1 second
+   vx0 = v * jnp.cos(theta[obs_steps - 1])
+   vy0 = v * jnp.sin(theta[obs_steps - 1])
+   pred_t = jnp.arange(T - obs_steps) * dt
+   pred_x = gt_x[obs_steps - 1] + vx0 * pred_t
+   pred_y = gt_y[obs_steps - 1] + vy0 * pred_t
+
+   plt.figure(figsize=(8, 6))
+   plt.plot(gt_x[:obs_steps], gt_y[:obs_steps], "ko-", label="Observed")
+   plt.plot(gt_x[obs_steps:], gt_y[obs_steps:], "g-", linewidth=2, label="True future")
+   plt.plot(pred_x, pred_y, "r--", linewidth=2, label="Constant velocity prediction")
+   plt.legend(); plt.axis("equal"); plt.grid(True)
+   plt.xlabel("x (m)"); plt.ylabel("y (m)")
+   plt.title("Constant Velocity Prediction vs Turning Vehicle")
+   plt.show()
+   #+end_src
+
+   *Jacobi (Rust)*
+
+   #+begin_src rust
+   use jacobi::prelude::*;
+   use jacobi::io::plot::Figure;
+
+   fn main() -> Result<()> {
+       let (dt, steps, v, omega, obs_steps) = (0.1, 40usize, 10.0, 0.3, 10usize);
+
+       // True trajectory (constant turn rate)
+       let t = Tensor::arange(0.0, steps as f64, 1.0) * dt;
+       let theta = &t * omega;
+       let gt_x = theta.sin() * (v / omega);
+       let gt_y = (1.0 - theta.cos()) * (v / omega);
+
+       // Constant velocity prediction from end of observation window
+       let last_idx = (obs_steps - 1) as isize;
+       let theta_0 = theta.index(last_idx);
+       let vx0 = theta_0.cos() * v;
+       let vy0 = theta_0.sin() * v;
+       let pred_t = Tensor::arange(0.0, (steps - obs_steps) as f64, 1.0) * dt;
+       let pred_x = gt_x.index(last_idx) + &pred_t * &vx0;
+       let pred_y = gt_y.index(last_idx) + &pred_t * &vy0;
+
+       let fut_x = gt_x.slice_axis(0, obs_steps, steps);
+       let fut_y = gt_y.slice_axis(0, obs_steps, steps);
+       let ade = ((&pred_x - &fut_x).powf(2.0) + (&pred_y - &fut_y).powf(2.0)).sqrt().mean().item()?;
+       println!("Constant-velocity ADE = {ade:.2} m");
+
+       Figure::new()
+           .title("Constant Velocity Prediction vs Turning Vehicle")
+           .xlabel("x (m)")
+           .ylabel("y (m)")
+           .plot(&gt_x.slice_axis(0, 0, obs_steps), &gt_y.slice_axis(0, 0, obs_steps), Some("Observed"))?
+           .plot(&fut_x, &fut_y, Some("True future"))?
+           .plot(&pred_x, &pred_y, Some("Constant velocity prediction"))?
+           .save_svg("constant_velocity_pred.svg")?;
+       Ok(())
+   }
+   #+end_src
+
+3. Implement a simple rule-based planner that decides between lane-keeping and stopping based on detected obstacles.
+
+   *PyTorch*
+
+   #+begin_src python
+   import torch
+
+   def rule_based_planner(ego_speed, obstacles, speed_limit=13.9):
+       """
+       Simple rule-based planner.
+       ego_speed: current speed (m/s)
+       obstacles: list of (distance, speed) tuples for vehicles ahead
+       speed_limit: max allowed speed (m/s), default ~50 km/h
+
+       Returns: (target_speed, action_label)
+       """
+       min_following_distance = 2.0 * ego_speed  # 2-second rule
+       emergency_distance = 5.0  # metres
+
+       if not obstacles:
+           return speed_limit, "cruise"
+
+       # Find closest obstacle ahead
+       obs_tensor = torch.tensor(obstacles, dtype=torch.float32)
+       idx = torch.argmin(obs_tensor[:, 0])
+       closest_dist = obs_tensor[idx, 0].item()
+       closest_speed = obs_tensor[idx, 1].item()
+
+       if closest_dist < emergency_distance:
+           return 0.0, "EMERGENCY STOP"
+       elif closest_dist < min_following_distance:
+           # Match speed of vehicle ahead
+           target = min(closest_speed, speed_limit)
+           return target, "following"
+       else:
+           return speed_limit, "cruise"
+
+   # Test scenarios
+   scenarios = [
+       (13.9, [], "Empty road"),
+       (13.9, [(30.0, 10.0)], "Slower car ahead"),
+       (13.9, [(3.0, 0.0)], "Stopped car very close"),
+       (13.9, [(50.0, 13.9)], "Car ahead at same speed"),
+   ]
+
+   for speed, obs, desc in scenarios:
+       target, action = rule_based_planner(speed, obs)
+       print(f"{desc:30s}  →  {action:15s} target_speed={target:.1f} m/s ({target*3.6:.0f} km/h)")
+   #+end_src
+
+   *JAX*
+
+   #+begin_src python
+   import jax.numpy as jnp
+
+   def rule_based_planner(ego_speed, obstacles, speed_limit=13.9):
+       """
+       Simple rule-based planner.
+       ego_speed: current speed (m/s)
+       obstacles: list of (distance, speed) tuples for vehicles ahead
+       speed_limit: max allowed speed (m/s), default ~50 km/h
+
+       Returns: (target_speed, action_label)
+       """
+       min_following_distance = 2.0 * ego_speed  # 2-second rule
+       emergency_distance = 5.0  # metres
+
+       if not obstacles:
+           return speed_limit, "cruise"
+
+       # Find closest obstacle ahead
+       closest_dist, closest_speed = min(obstacles, key=lambda o: o[0])
+
+       if closest_dist < emergency_distance:
+           return 0.0, "EMERGENCY STOP"
+       elif closest_dist < min_following_distance:
+           # Match speed of vehicle ahead
+           target = min(closest_speed, speed_limit)
+           return target, "following"
+       else:
+           return speed_limit, "cruise"
+
+   # Test scenarios
+   scenarios = [
+       (13.9, [], "Empty road"),
+       (13.9, [(30.0, 10.0)], "Slower car ahead"),
+       (13.9, [(3.0, 0.0)], "Stopped car very close"),
+       (13.9, [(50.0, 13.9)], "Car ahead at same speed"),
+   ]
+
+   for speed, obs, desc in scenarios:
+       target, action = rule_based_planner(speed, obs)
+       print(f"{desc:30s}  →  {action:15s} target_speed={target:.1f} m/s ({target*3.6:.0f} km/h)")
+   #+end_src
+
+   *Jacobi (Rust)*
+
+   #+begin_src rust
+   use jacobi::prelude::*;
+
+   fn rule_based_planner(ego_speed: f32, obstacles: &[(f32, f32)], speed_limit: f32) -> Result<(f32, &'static str)> {
+       let min_following_distance = 2.0 * ego_speed; // 2-second rule
+       let emergency_distance = 5.0;                 // metres
+
+       if obstacles.is_empty() {
+           return Ok((speed_limit, "cruise"));
+       }
+
+       let dists: Vec<f32> = obstacles.iter().map(|&(d, _)| d).collect();
+       let speeds: Vec<f32> = obstacles.iter().map(|&(_, s)| s).collect();
+       let d_tensor = Tensor::from_f32(&dists, &[dists.len()]);
+       let s_tensor = Tensor::from_f32(&speeds, &[speeds.len()]);
+
+       let idx = d_tensor.argmin().item_i32()? as isize;
+       let closest_dist = d_tensor.index(idx).item()?;
+       let closest_speed = s_tensor.index(idx).item()?;
+
+       if closest_dist < emergency_distance {
+           Ok((0.0, "EMERGENCY STOP"))
+       } else if closest_dist < min_following_distance {
+           Ok((closest_speed.min(speed_limit), "following"))
+       } else {
+           Ok((speed_limit, "cruise"))
+       }
+   }
+
+   fn main() -> Result<()> {
+       let scenarios: [(f32, &[(f32, f32)], &str); 4] = [
+           (13.9, &[], "Empty road"),
+           (13.9, &[(30.0, 10.0)], "Slower car ahead"),
+           (13.9, &[(3.0, 0.0)], "Stopped car very close"),
+           (13.9, &[(50.0, 13.9)], "Car ahead at same speed"),
+       ];
+
+       for (speed, obs, desc) in scenarios {
+           let (target, action) = rule_based_planner(speed, obs, 13.9)?;
+           println!("{desc:30}  ->  {action:15} target_speed={target:.1} m/s ({:.0} km/h)", target * 3.6);
+       }
+       Ok(())
+   }
+   #+end_src

@@ -1,0 +1,810 @@
+* Reinforcement Learning
+:PROPERTIES:
+:CUSTOM_ID: reinforcement-learning
+:END:
+/Reinforcement learning trains agents to make sequential decisions by maximising cumulative reward through trial and error. This file covers MDPs, value functions, Bellman equations, Q-learning, policy gradients, actor-critic methods, PPO, and RLHF, the framework behind game-playing agents and language model alignment./
+
+- Supervised learning needs labelled data. Unsupervised learning finds patterns in unlabelled data. *Reinforcement learning (RL)* is different from both: an agent learns by interacting with an environment, taking actions, and receiving rewards. There are no correct labels; the agent must discover good behaviour through trial and error.
+
+- Think of teaching a dog a new trick. You do not show it a dataset of correct behaviours. Instead, it tries things, you give treats for good actions, and over time it figures out what you want. RL formalises this process.
+
+- The RL setup has five core components. The *agent* is the learner and decision-maker. The *environment* is everything outside the agent that it interacts with. At each time step, the agent observes a *state* \(s_t\), chooses an *action* \(a_t\), receives a *reward* \(r_t\), and transitions to a new state \(s_{t+1}\). The agent's goal is to maximise the total reward it collects over time.
+
+[[../images/mdp_agent_loop.svg]]
+
+- A *policy* \(\pi\) is the agent's strategy: a mapping from states to actions. A deterministic policy gives one action per state: \(a = \pi(s)\). A stochastic policy gives a probability distribution over actions: \(\pi(a \mid s)\). The goal of RL is to find the optimal policy, the one that maximises expected cumulative reward.
+
+- The mathematical framework for RL is the *Markov Decision Process (MDP)*, defined by a tuple \((S, A, P, R, \gamma)\): a set of states \(S\), a set of actions \(A\), transition probabilities \(P(s' \mid s, a)\), a reward function \(R(s, a)\), and a discount factor \(\gamma\).
+
+- The *Markov property* (from chapter 05) says the future depends only on the current state, not on the history of how you got there: \(P(s_{t+1} \mid s_t, a_t, s_{t-1}, \ldots) = P(s_{t+1} \mid s_t, a_t)\). This means the state contains all the information needed to make a decision.
+
+- The *discount factor* \(\gamma \in [0, 1)\) determines how much the agent cares about future rewards versus immediate ones. The discounted return from time \(t\) is:
+
+\[G_t = r_t + \gamma r_{t+1} + \gamma^2 r_{t+2} + \cdots = \sum_{k=0}^{\infty} \gamma^k r_{t+k}\]
+
+- With \(\gamma = 0\), the agent is completely myopic, caring only about the next reward. With \(\gamma\) close to 1, the agent is far-sighted. The discount factor also ensures the sum converges (if rewards are bounded), which is important for mathematical well-definedness.
+
+- *Value functions* estimate how good it is to be in a state (or to take an action in a state). The *state-value function* \(V^\pi(s)\) is the expected return starting from state \(s\) and following policy \(\pi\):
+
+\[V^\pi(s) = \mathbb{E}_\pi \left[ G_t \mid s_t = s \right]\]
+
+- The *action-value function* \(Q^\pi(s, a)\) is the expected return starting from state \(s\), taking action \(a\), and then following \(\pi\):
+
+\[Q^\pi(s, a) = \mathbb{E}_\pi \left[ G_t \mid s_t = s, a_t = a \right]\]
+
+- The relationship: \(V^\pi(s) = \sum_a \pi(a \mid s) \, Q^\pi(s, a)\). The state value is the average of action values, weighted by the policy.
+
+- The *Bellman equation* expresses a recursive relationship: the value of a state equals the immediate reward plus the discounted value of the next state. For the state-value function:
+
+\[V^\pi(s) = \sum_a \pi(a \mid s) \sum_{s'} P(s' \mid s, a) \left[ R(s, a) + \gamma \, V^\pi(s') \right]\]
+
+- For the optimal value function \(V^{*}(s)\), the agent always picks the best action:
+
+\[V^{*}(s) = \max_a \sum_{s'} P(s' \mid s, a) \left[ R(s, a) + \gamma \, V^{*}(s') \right]\]
+
+- Similarly, the *Bellman optimality equation* for \(Q^{*}\):
+
+\[Q^{*}(s, a) = \sum_{s'} P(s' \mid s, a) \left[ R(s, a) + \gamma \max_{a'} Q^{*}(s', a') \right]\]
+
+- Once you have \(Q^{*}\), the optimal policy is trivial: always pick the action with the highest Q-value: \(\pi^{*}(s) = \arg\max_a Q^{*}(s, a)\).
+
+- *Dynamic programming* methods solve MDPs when you know the transition probabilities and rewards (the full model). *Policy evaluation* computes \(V^\pi\) for a given policy by iteratively applying the Bellman equation until convergence. *Policy improvement* takes the value function and constructs a better policy by acting greedily: \(\pi'(s) = \arg\max_a \sum_{s'} P(s' \mid s, a)[R(s,a) + \gamma V^\pi(s')]\).
+
+- *Policy iteration* alternates between evaluation and improvement until the policy stops changing. It is guaranteed to converge to the optimal policy.
+
+- *Value iteration* combines both steps into one: it repeatedly applies the Bellman optimality equation until \(V^{*}\) converges, then extracts the policy.
+
+\[V(s) \leftarrow \max_a \sum_{s'} P(s' \mid s, a) \left[ R(s, a) + \gamma \, V(s') \right]\]
+
+- Dynamic programming requires knowing \(P(s' \mid s, a)\), which is often impractical. In most real problems, the agent does not know the environment's dynamics; it can only interact with it. This is where *model-free* methods come in.
+
+- *Temporal Difference (TD) learning* learns from experience without knowing the model. The key idea is *bootstrapping*: instead of waiting until the end of an episode to compute the actual return \(G_t\), you estimate it using the current value function:
+
+\[V(s_t) \leftarrow V(s_t) + \alpha \left[ r_t + \gamma \, V(s_{t+1}) - V(s_t) \right]\]
+
+- The term in brackets is the *TD error*: the difference between the *TD target* (\(r_t + \gamma V(s_{t+1})\)) and the current estimate \(V(s_t)\). If the TD error is positive, the state was better than expected, so we increase its value. If negative, we decrease it.
+
+[[../images/td_update.svg]]
+
+- TD learning updates after every single step (not after complete episodes), which makes it much more efficient than Monte Carlo methods. It also works in continuing (non-episodic) environments.
+
+- *SARSA* (State-Action-Reward-State-Action) is TD learning applied to Q-values. The agent takes action \(a\) in state \(s\), observes reward \(r\) and next state \(s'\), then chooses next action \(a'\) according to its policy:
+
+\[Q(s, a) \leftarrow Q(s, a) + \alpha \left[ r + \gamma \, Q(s', a') - Q(s, a) \right]\]
+
+- SARSA is *on-policy*: it updates using the action the agent actually takes, which includes exploration. This makes SARSA more conservative; it learns a policy that accounts for its own exploration noise.
+
+- *Q-learning* is the most famous RL algorithm. It is like SARSA, but instead of using the action the agent actually takes, it uses the best possible action:
+
+\[Q(s, a) \leftarrow Q(s, a) + \alpha \left[ r + \gamma \max_{a'} Q(s', a') - Q(s, a) \right]\]
+
+- Q-learning is *off-policy*: it learns the optimal Q-values regardless of the policy being followed. The agent can explore randomly while still learning the optimal action values. This makes Q-learning more aggressive and often faster to converge, but it can overestimate values.
+
+- *Exploration vs exploitation* is the fundamental dilemma: should the agent exploit what it already knows (choose the action with the highest estimated value) or explore unknown actions (which might turn out to be better)?
+
+- The simplest strategy is *epsilon-greedy*: with probability \(\epsilon\), take a random action (explore); with probability \(1 - \epsilon\), take the greedy action (exploit). A common schedule starts with high \(\epsilon\) (lots of exploration) and decays it over time.
+
+- Tabular methods (storing a value for each state-action pair in a table) work for small, discrete state spaces. For large or continuous state spaces, you need function approximation. *Deep Q-Networks (DQN)* use a neural network to approximate \(Q(s, a; \theta)\), where \(\theta\) are the network weights.
+
+- DQN introduced two critical stabilisation techniques. *Experience replay*: instead of learning from consecutive transitions (which are highly correlated), store transitions in a replay buffer and sample random mini-batches for training. This breaks correlations and reuses data efficiently.
+
+- *Target network*: use a separate, slowly-updated copy of the network to compute TD targets. Without this, the target moves every time you update the network, creating a "chasing your own tail" instability. The target network is updated periodically (hard update every \(N\) steps) or continuously (soft update: \(\theta^{-} \leftarrow \tau\theta + (1-\tau)\theta^{-}\)).
+
+- The DQN loss is just MSE between predicted Q-values and TD targets:
+
+\[\mathcal{L}(\theta) = \mathbb{E} \left[ \left( r + \gamma \max_{a'} Q(s', a'; \theta^{-}) - Q(s, a; \theta) \right)^2 \right]\]
+
+- All the methods so far learn value functions and derive policies from them. *Policy gradient* methods take a different approach: they directly parameterise the policy \(\pi(a \mid s; \theta)\) and optimise it by gradient ascent on expected return.
+
+- The *policy gradient theorem* gives the gradient of expected return with respect to policy parameters:
+
+\[\nabla_\theta J(\theta) = \mathbb{E}_\pi \left[ \nabla_\theta \log \pi(a \mid s; \theta) \cdot G_t \right]\]
+
+- This says: increase the probability of actions that led to high returns, decrease the probability of actions that led to low returns. The log-probability gradient gives the direction to change the policy, and \(G_t\) scales how much to change it.
+
+- *REINFORCE* is the simplest policy gradient algorithm. Run an episode, compute returns \(G_t\) for each step, and update:
+
+\[\theta \leftarrow \theta + \alpha \, \nabla_\theta \log \pi(a_t \mid s_t; \theta) \cdot G_t\]
+
+- REINFORCE has high variance because \(G_t\) is a noisy, single-sample estimate of the expected return. A common fix is to subtract a *baseline* (typically the average return or a learned value function) to reduce variance without introducing bias:
+
+\[\theta \leftarrow \theta + \alpha \, \nabla_\theta \log \pi(a_t \mid s_t; \theta) \cdot (G_t - b)\]
+
+- *Actor-Critic* methods use two networks. The *actor* is the policy \(\pi(a \mid s; \theta)\). The *critic* is a value function \(V(s; \phi)\) that serves as the baseline. The advantage \(A_t = r_t + \gamma V(s_{t+1}) - V(s_t)\) replaces \(G_t - b\):
+
+\[\theta \leftarrow \theta + \alpha \, \nabla_\theta \log \pi(a_t \mid s_t; \theta) \cdot A_t\]
+
+- The critic is updated by minimising TD error, just like value-based methods. The actor is updated using the policy gradient, with the critic's advantage estimate reducing variance. This is the best of both worlds.
+
+[[../images/actor_critic.svg]]
+
+- *PPO* (Proximal Policy Optimization) is the most widely used policy gradient algorithm in practice. It addresses a key problem: if a policy update is too large, performance can collapse catastrophically.
+
+- PPO uses a *clipped surrogate objective*. Let \(r_t(\theta) = \frac{\pi(a_t | s_t; \theta)}{\pi(a_t | s_t; \theta_{\text{old}})}\) be the probability ratio between new and old policies. The loss is:
+
+\[\mathcal{L}^{\text{CLIP}}(\theta) = \mathbb{E} \left[ \min\!\left( r_t(\theta) A_t, \; \text{clip}(r_t(\theta), 1-\epsilon, 1+\epsilon) A_t \right) \right]\]
+
+- The clipping (typically \(\epsilon = 0.2\)) prevents the ratio from moving too far from 1, which keeps updates small and stable. If the advantage is positive (action was good), the ratio is capped at \(1 + \epsilon\). If negative (action was bad), the ratio is capped at \(1 - \epsilon\). This is simpler and more stable than earlier trust-region methods (TRPO).
+
+- PPO is what was used to train ChatGPT-style models via *RLHF* (Reinforcement Learning from Human Feedback). In RLHF, a reward model is trained on human preference data (which of two outputs do humans prefer?), and then PPO optimises the language model's policy to maximise this learned reward.
+
+- *DPO* (Direct Preference Optimization) simplifies RLHF by eliminating the reward model entirely. Instead of training a reward model and then running RL, DPO derives a closed-form loss that directly optimises the policy from preference data:
+
+\[\mathcal{L}_{\text{DPO}}(\theta) = -\mathbb{E} \left[ \log \sigma\!\left( \beta \log \frac{\pi_\theta(y_w \mid x)}{\pi_{\text{ref}}(y_w \mid x)} - \beta \log \frac{\pi_\theta(y_l \mid x)}{\pi_{\text{ref}}(y_l \mid x)} \right) \right]\]
+
+- Here \(y_w\) is the preferred (winning) response and \(y_l\) is the dispreferred (losing) response. DPO increases the relative probability of preferred outputs and is much simpler to implement than PPO-based RLHF.
+
+- Two widely adopted offline preference methods extend DPO by removing key bottlenecks. *SimPO* (Simple Preference Optimisation, Meng et al., 2024) drops the frozen reference model \(\pi_{\text{ref}}\) altogether and defines the implicit reward as the length-normalised average log-probability of the response, \(r_{\text{SimPO}}(x, y) = \frac{\beta}{|y|} \sum_{i=1}^{|y|} \log \pi_\theta(y_i \mid x, y_{<i})\), paired with a target margin \(\gamma\) between winning and losing completions. Removing the reference model cuts memory overhead, while dividing by length \(|y|\) stops the policy from inflating scores simply by generating longer text.
+
+- *KTO* (Kahneman-Tversky Optimisation, Ethayarajh et al., 2024) removes the need for paired preference comparisons \((y_w, y_l)\) and learns directly from unpaired binary feedback (such as a single thumbs-up or thumbs-down rating). Inspired by prospect theory in behavioural economics, KTO weights the penalty on undesirable outputs more heavily than the reward on desirable ones, mirroring human loss aversion and making it practical when preference pairs are scarce.
+
+- While offline methods are simple, online RL remains essential for teaching models to discover new multi-step reasoning strategies. In standard PPO for language models, the biggest practical bottleneck is the *critic (value) network*, which is typically a second full-sized language model trained alongside the policy to estimate state values. Keeping actor, critic, reference, and reward models in memory at once is costly, and learning accurate per-token values is notoriously noisy when a single outcome score only arrives at the end of a long response.
+
+- *GRPO* (Group Relative Policy Optimisation, introduced in DeepSeekMath by Shao et al., 2024, and central to DeepSeek-R1) eliminates the critic network completely. For each prompt \(q\), the current policy samples a group of \(G\) candidate completions \(\{o_1, o_2, \dots, o_G\}\), scores each completion to obtain rewards \(\mathbf{r} = (r_1, \dots, r_G)\), and computes each completion's advantage by normalising its reward relative to its peers in the group.
+
+\[A_i = \frac{r_i - \text{mean}(\mathbf{r})}{\text{std}(\mathbf{r})}\]
+
+- Completions that beat the group average receive a positive advantage and are reinforced, while weaker completions receive a negative advantage and are suppressed. The policy is then updated with a PPO-style clipped surrogate objective plus an explicit KL penalty anchoring \(\pi_\theta\) to the reference policy \(\pi_{\text{ref}}\) (with importance ratio \(\rho_i(\theta) = \frac{\pi_\theta(o_i \mid q)}{\pi_{\theta_{\text{old}}}(o_i \mid q)}\)).
+
+\[\mathcal{J}_{\text{GRPO}}(\theta) = \mathbb{E}\!\left[ \frac{1}{G} \sum_{i=1}^{G} \min\!\left( \rho_i(\theta) A_i, \; \text{clip}\!\left(\rho_i(\theta), 1-\epsilon, 1+\epsilon\right) A_i \right) - \beta \, D_{\text{KL}}\!\left(\pi_\theta \,\|\, \pi_{\text{ref}}\right) \right]\]
+
+- *RLVR* (Reinforcement Learning with Verifiable Rewards, popularised across reasoning pipelines such as DeepSeek-R1 and Tulu 3 by Lambert et al., 2024) pairs naturally with GRPO. Rather than relying on a learned neural reward model that can be exploited through verbose phrasing or formatting quirks (reward hacking), RLVR scores completions with deterministic, programmatic verifiers in domains with objective ground truth, such as symbolic checkers for mathematics or unit-test suites for code. Given an unhackable correctness signal, RL encourages models to spend more reasoning steps, verify intermediate algebra, and self-correct dead ends.
+
+[[../images/grpo_vs_ppo_rlvr.svg]]
+
+- Two important distinctions in RL algorithms. *On-policy vs off-policy*: on-policy methods (SARSA, PPO) learn from data generated by the current policy; off-policy methods (Q-learning, DQN) can learn from data generated by any policy. Off-policy methods are more sample-efficient (they reuse old data) but can be less stable.
+
+- *Model-based vs model-free*: model-free methods (everything discussed so far) learn values or policies directly from experience. Model-based methods learn a model of the environment (\(P(s' \mid s, a)\) and \(R(s, a)\)) and use it for planning (imagining future trajectories without actually taking actions). Model-based methods are more sample-efficient but add the complexity of learning an accurate model.
+
+- To summarise the RL landscape:
+
+| Method          | Type                   | Key Idea                           | Strength                          |
+|-----------------+------------------------+------------------------------------+-----------------------------------|
+| Value Iteration | DP, model-based        | Bellman optimality                 | Exact solution (small MDPs)       |
+| SARSA           | TD, on-policy          | Learn Q on-policy                  | Conservative, safe                |
+| Q-Learning      | TD, off-policy         | Learn Q*, greedy target            | Simple, effective                 |
+| DQN             | Deep, off-policy       | Neural Q + replay + target net     | Scales to high-dim states         |
+| REINFORCE       | Policy gradient        | Gradient of log-prob * return      | Simple policy optimisation        |
+| Actor-Critic    | PG + value             | Actor + critic for low variance    | Practical and flexible            |
+| PPO             | PG, clipped            | Trust-region-like stability        | Industry standard                 |
+| DPO             | Direct preference      | Skip reward model                  | Simpler RLHF                      |
+| SimPO / KTO     | Offline preference     | Reference-free / unpaired binary   | Lower memory, flexible data       |
+| GRPO + RLVR     | Online PG, critic-free | Group-relative baseline + verifier | Scales reasoning without a critic |
+
+** Coding Tasks (use CoLab or notebook)
+:PROPERTIES:
+:CUSTOM_ID: coding-tasks-use-colab-or-notebook
+:END:
+1. Implement value iteration for a simple gridworld. Compute the optimal value function and extract the optimal policy. Visualise both as a heatmap and arrow plot.
+
+   *PyTorch*
+
+   #+begin_src python
+   import torch
+   import matplotlib.pyplot as plt
+
+   # 4x4 gridworld: goal at (3,3), reward -1 per step, 0 at goal
+   grid_size = 4
+   gamma = 0.99
+   goal = (3, 3)
+
+   # Actions: up, down, left, right
+   actions = [(-1, 0), (1, 0), (0, -1), (0, 1)]
+   action_arrows = ["\u2191", "\u2193", "\u2190", "\u2192"]
+
+   def step(s, a):
+       """Deterministic transition."""
+       return (
+           max(0, min(grid_size - 1, s[0] + a[0])),
+           max(0, min(grid_size - 1, s[1] + a[1])),
+       )
+
+   # Value iteration
+   V = torch.zeros((grid_size, grid_size))
+   for iteration in range(100):
+       V_new = V.clone()
+       for i in range(grid_size):
+           for j in range(grid_size):
+               if (i, j) == goal:
+                   continue
+               values = [
+                   -1.0 + gamma * V[step((i, j), a)].item() for a in actions
+               ]
+               V_new[i, j] = max(values)
+       if torch.max(torch.abs(V_new - V)) < 1e-6:
+           print(f"Converged in {iteration + 1} iterations")
+           V = V_new
+           break
+       V = V_new
+
+   # Extract policy
+   policy = [["" for _ in range(grid_size)] for _ in range(grid_size)]
+   for i in range(grid_size):
+       for j in range(grid_size):
+           if (i, j) == goal:
+               policy[i][j] = "G"
+               continue
+           best_a = max(
+               range(4),
+               key=lambda a: -1.0 + gamma * V[step((i, j), actions[a])].item(),
+           )
+           policy[i][j] = action_arrows[best_a]
+
+   fig, axes = plt.subplots(1, 2, figsize=(10, 4))
+   im = axes[0].imshow(V.numpy(), cmap="YlOrRd_r")
+   axes[0].set_title("Optimal Value Function")
+   for i in range(grid_size):
+       for j in range(grid_size):
+           axes[0].text(j, i, f"{V[i, j]:.1f}", ha="center", va="center", fontsize=10)
+   plt.colorbar(im, ax=axes[0])
+
+   axes[1].imshow(torch.ones((grid_size, grid_size)).numpy(), cmap="Greys", vmin=0, vmax=2)
+   axes[1].set_title("Optimal Policy")
+   for i in range(grid_size):
+       for j in range(grid_size):
+           axes[1].text(j, i, policy[i][j], ha="center", va="center", fontsize=18)
+   plt.tight_layout(); plt.show()
+   #+end_src
+
+   *JAX*
+
+   #+begin_src python
+   import jax.numpy as jnp
+   import matplotlib.pyplot as plt
+
+   # 4x4 gridworld: goal at (3,3), reward -1 per step, 0 at goal
+   grid_size = 4
+   gamma = 0.99
+   goal = (3, 3)
+
+   # Actions: up, down, left, right
+   actions = [(-1, 0), (1, 0), (0, -1), (0, 1)]
+   action_names = ['up', 'down', 'left', 'right']
+   action_arrows = ['\u2191', '\u2193', '\u2190', '\u2192']
+
+   def step(s, a):
+       """Deterministic transition."""
+       ns = (max(0, min(grid_size-1, s[0]+a[0])),
+             max(0, min(grid_size-1, s[1]+a[1])))
+       return ns
+
+   # Value iteration
+   V = jnp.zeros((grid_size, grid_size))
+   for iteration in range(100):
+       V_new = jnp.array(V)
+       for i in range(grid_size):
+           for j in range(grid_size):
+               if (i, j) == goal:
+                   continue
+               values = []
+               for a in actions:
+                   ns = step((i, j), a)
+                   values.append(-1 + gamma * float(V[ns[0], ns[1]]))
+               V_new = V_new.at[i, j].set(max(values))
+       if jnp.max(jnp.abs(V_new - V)) < 1e-6:
+           print(f"Converged in {iteration+1} iterations")
+           break
+       V = V_new
+
+   # Extract policy
+   policy = [['' for _ in range(grid_size)] for _ in range(grid_size)]
+   for i in range(grid_size):
+       for j in range(grid_size):
+           if (i, j) == goal:
+               policy[i][j] = 'G'
+               continue
+           best_a = max(range(4), key=lambda a: -1 + gamma * float(V[step((i,j), actions[a])[0], step((i,j), actions[a])[1]]))
+           policy[i][j] = action_arrows[best_a]
+
+   fig, axes = plt.subplots(1, 2, figsize=(10, 4))
+   im = axes[0].imshow(V, cmap='YlOrRd_r')
+   axes[0].set_title("Optimal Value Function")
+   for i in range(grid_size):
+       for j in range(grid_size):
+           axes[0].text(j, i, f"{V[i,j]:.1f}", ha='center', va='center', fontsize=10)
+   plt.colorbar(im, ax=axes[0])
+
+   axes[1].imshow(jnp.ones((grid_size, grid_size)), cmap='Greys', vmin=0, vmax=2)
+   axes[1].set_title("Optimal Policy")
+   for i in range(grid_size):
+       for j in range(grid_size):
+           axes[1].text(j, i, policy[i][j], ha='center', va='center', fontsize=18)
+   plt.tight_layout(); plt.show()
+   #+end_src
+
+   *Jacobi (Rust)*
+
+   #+begin_src rust
+   use jacobi::io::plot::Figure;
+   use jacobi::prelude::*;
+
+   fn step(r: usize, c: usize, dr: isize, dc: isize, grid: usize) -> (usize, usize) {
+       let nr = (r as isize + dr).clamp(0, grid as isize - 1) as usize;
+       let nc = (c as isize + dc).clamp(0, grid as isize - 1) as usize;
+       (nr, nc)
+   }
+
+   fn main() -> Result<()> {
+       let grid = 4usize;
+       let gamma = 0.99_f32;
+       let goal = (3usize, 3usize);
+       let actions = [(-1isize, 0), (1, 0), (0, -1), (0, 1)];
+       let arrows = ["↑", "↓", "←", "→"];
+
+       let mut v = vec![0.0_f32; grid * grid];
+       for iteration in 0..100 {
+           let mut v_new = v.clone();
+           for r in 0..grid {
+               for c in 0..grid {
+                   if (r, c) == goal {
+                       continue;
+                   }
+                   let best = actions
+                       .iter()
+                       .map(|&(dr, dc)| {
+                           let (nr, nc) = step(r, c, dr, dc, grid);
+                           -1.0 + gamma * v[nr * grid + nc]
+                       })
+                       .fold(f32::NEG_INFINITY, f32::max);
+                   v_new[r * grid + c] = best;
+               }
+           }
+           let diff = (&Tensor::from_f32(&v_new, &[grid, grid])
+               - &Tensor::from_f32(&v, &[grid, grid]))
+               .abs()
+               .max()
+               .item()?;
+           v = v_new;
+           if diff < 1e-6 {
+               println!("Converged in {} iterations", iteration + 1);
+               break;
+           }
+       }
+
+       println!("Optimal policy:");
+       for r in 0..grid {
+           let mut row = String::new();
+           for c in 0..grid {
+               if (r, c) == goal {
+                   row.push_str(" G ");
+               } else {
+                   let best_a = (0..4)
+                       .max_by(|&a, &b| {
+                           let (ar, ac) = step(r, c, actions[a].0, actions[a].1, grid);
+                           let (br, bc) = step(r, c, actions[b].0, actions[b].1, grid);
+                           v[ar * grid + ac].total_cmp(&v[br * grid + bc])
+                       })
+                       .unwrap();
+                   row.push_str(&format!(" {} ", arrows[best_a]));
+               }
+           }
+           println!("{row}");
+       }
+
+       let v_tensor = Tensor::from_f32(&v, &[grid, grid]);
+       Figure::new()
+           .title("Optimal Value Function")
+           .imshow(&v_tensor)?
+           .save_svg("value_iteration.svg")?;
+       Ok(())
+   }
+   #+end_src
+
+2. Implement tabular Q-learning on a simple gridworld. Train the agent, plot the learning curve, and show the learned Q-values.
+
+   *PyTorch*
+
+   #+begin_src python
+   import torch
+   import matplotlib.pyplot as plt
+
+   grid_size = 5
+   goal = (4, 4)
+   actions = [(-1, 0), (1, 0), (0, -1), (0, 1)]
+
+   # Q-table: (grid_size, grid_size, 4)
+   Q = torch.zeros((grid_size, grid_size, 4))
+
+   alpha = 0.1
+   gamma = 0.95
+   epsilon = 1.0
+   epsilon_decay = 0.995
+   min_epsilon = 0.01
+
+   def step(s, a_idx):
+       a = actions[a_idx]
+       ns = (
+           max(0, min(grid_size - 1, s[0] + a[0])),
+           max(0, min(grid_size - 1, s[1] + a[1])),
+       )
+       r = 0.0 if ns == goal else -1.0
+       done = ns == goal
+       return ns, r, done
+
+   torch.manual_seed(42)
+   rewards_per_episode = []
+
+   for _ in range(500):
+       s = (0, 0)
+       total_reward = 0.0
+       for _ in range(100):
+           if torch.rand(()).item() < epsilon:
+               a = int(torch.randint(0, 4, ()).item())
+           else:
+               a = int(torch.argmax(Q[s[0], s[1]]).item())
+
+           ns, r, done = step(s, a)
+           total_reward += r
+           # Q-learning update
+           Q[s[0], s[1], a] += alpha * (r + gamma * torch.max(Q[ns[0], ns[1]]) - Q[s[0], s[1], a])
+           s = ns
+           if done:
+               break
+       rewards_per_episode.append(total_reward)
+       epsilon = max(min_epsilon, epsilon * epsilon_decay)
+
+   plt.figure(figsize=(8, 4))
+   window = 20
+   smoothed = [
+       sum(rewards_per_episode[max(0, i - window) : i + 1]) / min(i + 1, window)
+       for i in range(len(rewards_per_episode))
+   ]
+   plt.plot(smoothed, color="#3498db", linewidth=1.5)
+   plt.xlabel("Episode"); plt.ylabel("Total Reward (smoothed)")
+   plt.title("Q-Learning on Gridworld")
+   plt.grid(alpha=0.3); plt.show()
+
+   arrow = ["\u2191", "\u2193", "\u2190", "\u2192"]
+   print("Learned policy:")
+   for i in range(grid_size):
+       row = ""
+       for j in range(grid_size):
+           if (i, j) == goal:
+               row += " G "
+           else:
+               row += f" {arrow[int(torch.argmax(Q[i, j]).item())]} "
+       print(row)
+   #+end_src
+
+   *JAX*
+
+   #+begin_src python
+   import jax
+   import jax.numpy as jnp
+   import matplotlib.pyplot as plt
+
+   grid_size = 5
+   goal = (4, 4)
+   actions = [(-1,0), (1,0), (0,-1), (0,1)]
+
+   # Q-table
+   Q = {}
+   for i in range(grid_size):
+       for j in range(grid_size):
+           Q[(i,j)] = [0.0] * 4
+
+   alpha = 0.1
+   gamma = 0.95
+   epsilon = 1.0
+   epsilon_decay = 0.995
+   min_epsilon = 0.01
+
+   def step(s, a_idx):
+       a = actions[a_idx]
+       ns = (max(0, min(grid_size-1, s[0]+a[0])),
+             max(0, min(grid_size-1, s[1]+a[1])))
+       r = 0.0 if ns == goal else -1.0
+       done = ns == goal
+       return ns, r, done
+
+   key = jax.random.PRNGKey(42)
+   rewards_per_episode = []
+
+   for ep in range(500):
+       s = (0, 0)
+       total_reward = 0
+       for _ in range(100):
+           key, subkey = jax.random.split(key)
+           if float(jax.random.uniform(subkey)) < epsilon:
+               key, subkey = jax.random.split(key)
+               a = int(jax.random.randint(subkey, (), 0, 4))
+           else:
+               a = max(range(4), key=lambda i: Q[s][i])
+
+           ns, r, done = step(s, a)
+           total_reward += r
+           # Q-learning update
+           Q[s][a] += alpha * (r + gamma * max(Q[ns]) - Q[s][a])
+           s = ns
+           if done:
+               break
+       rewards_per_episode.append(total_reward)
+       epsilon = max(min_epsilon, epsilon * epsilon_decay)
+
+   plt.figure(figsize=(8, 4))
+   # Smooth the curve
+   window = 20
+   smoothed = [sum(rewards_per_episode[max(0,i-window):i+1])/min(i+1, window)
+               for i in range(len(rewards_per_episode))]
+   plt.plot(smoothed, color='#3498db', linewidth=1.5)
+   plt.xlabel("Episode"); plt.ylabel("Total Reward (smoothed)")
+   plt.title("Q-Learning on Gridworld")
+   plt.grid(alpha=0.3); plt.show()
+
+   # Show learned policy
+   arrow = ['\u2191', '\u2193', '\u2190', '\u2192']
+   print("Learned policy:")
+   for i in range(grid_size):
+       row = ""
+       for j in range(grid_size):
+           if (i,j) == goal:
+               row += " G "
+           else:
+               row += f" {arrow[max(range(4), key=lambda a: Q[(i,j)][a])]} "
+       print(row)
+   #+end_src
+
+   *Jacobi (Rust)*
+
+   #+begin_src rust
+   use jacobi::io::plot::Figure;
+   use jacobi::prelude::*;
+
+   fn main() -> Result<()> {
+       manual_seed(42);
+       let grid = 5usize;
+       let goal = (4usize, 4usize);
+       let actions = [(-1isize, 0), (1, 0), (0, -1), (0, 1)];
+       let arrows = ["↑", "↓", "←", "→"];
+
+       let mut q = vec![[0.0_f32; 4]; grid * grid];
+       let (alpha, gamma) = (0.1_f32, 0.95_f32);
+       let (mut epsilon, epsilon_decay, min_epsilon) = (1.0_f32, 0.995_f32, 0.01_f32);
+
+       // Pre-sample exploration draws using Jacobi's RNG
+       let episodes = 500usize;
+       let max_steps = 100usize;
+       let eps_draws = Tensor::rand(&[episodes * max_steps]).to_vec_f32()?;
+       let rand_acts = Tensor::randint(0, 4, &[episodes * max_steps]).to_vec_f32()?;
+       let mut cursor = 0usize;
+
+       let mut rewards = Vec::with_capacity(episodes);
+       for _ in 0..episodes {
+           let mut s = (0usize, 0usize);
+           let mut total_reward = 0.0_f32;
+           for _ in 0..max_steps {
+               let a = if eps_draws[cursor] < epsilon {
+                   rand_acts[cursor] as usize
+               } else {
+                   let qs = q[s.0 * grid + s.1];
+                   (0..4).max_by(|&i, &j| qs[i].total_cmp(&qs[j])).unwrap()
+               };
+               cursor += 1;
+
+               let (dr, dc) = actions[a];
+               let ns = (
+                   (s.0 as isize + dr).clamp(0, grid as isize - 1) as usize,
+                   (s.1 as isize + dc).clamp(0, grid as isize - 1) as usize,
+               );
+               let done = ns == goal;
+               let r = if done { 0.0 } else { -1.0 };
+               total_reward += r;
+
+               let max_next = q[ns.0 * grid + ns.1]
+                   .iter()
+                   .copied()
+                   .fold(f32::NEG_INFINITY, f32::max);
+               let idx = s.0 * grid + s.1;
+               q[idx][a] += alpha * (r + gamma * max_next - q[idx][a]);
+               s = ns;
+               if done {
+                   break;
+               }
+           }
+           rewards.push(total_reward);
+           epsilon = (epsilon * epsilon_decay).max(min_epsilon);
+       }
+
+       // Moving average of episode rewards
+       let window = 20usize;
+       let smoothed: Vec<f32> = (0..episodes)
+           .map(|i| {
+               let start = i.saturating_sub(window - 1);
+               let slice = &rewards[start..=i];
+               slice.iter().sum::<f32>() / slice.len() as f32
+           })
+           .collect();
+
+       Figure::new()
+           .title("Q-Learning on Gridworld")
+           .xlabel("Episode")
+           .ylabel("Total Reward (smoothed)")
+           .plot(
+               &Tensor::arange(0.0, episodes as f64, 1.0),
+               &Tensor::from_f32(&smoothed, &[episodes]),
+               Some("Smoothed reward"),
+           )?
+           .save_svg("q_learning_curve.svg")?;
+
+       println!("Learned policy:");
+       for r in 0..grid {
+           let mut row = String::new();
+           for c in 0..grid {
+               if (r, c) == goal {
+                   row.push_str(" G ");
+               } else {
+                   let qs = q[r * grid + c];
+                   let best = (0..4).max_by(|&i, &j| qs[i].total_cmp(&qs[j])).unwrap();
+                   row.push_str(&format!(" {} ", arrows[best]));
+               }
+           }
+           println!("{row}");
+       }
+       Ok(())
+   }
+   #+end_src
+
+3. Implement REINFORCE on a multi-armed bandit problem. Show how the policy evolves over training to favour the best arm.
+
+   *PyTorch*
+
+   #+begin_src python
+   import torch
+   import torch.nn.functional as F
+   import matplotlib.pyplot as plt
+
+   # 5-armed bandit with different expected rewards
+   true_rewards = torch.tensor([0.2, 0.5, 0.8, 0.3, 0.1])
+   n_arms = len(true_rewards)
+
+   # Policy: softmax over logits
+   logits = torch.zeros(n_arms)
+   lr = 0.1
+   torch.manual_seed(42)
+
+   policy_history = []
+   reward_history = []
+
+   for _ in range(2000):
+       probs = F.softmax(logits, dim=0)
+       policy_history.append(probs.clone())
+
+       # Sample action
+       action = int(torch.multinomial(probs, num_samples=1).item())
+
+       # Get reward (Bernoulli)
+       reward = float(torch.rand(()).item() < true_rewards[action].item())
+       reward_history.append(reward)
+
+       # REINFORCE update: grad log pi(a) = one_hot(a) - probs
+       one_hot = F.one_hot(torch.tensor(action), num_classes=n_arms).float()
+       grad_log_pi = one_hot - probs
+       logits = logits + lr * reward * grad_log_pi
+
+   policy_history = torch.stack(policy_history)
+
+   fig, axes = plt.subplots(1, 2, figsize=(12, 4))
+   colors = ["#3498db", "#e74c3c", "#27ae60", "#9b59b6", "#f39c12"]
+   for i in range(n_arms):
+       axes[0].plot(
+           policy_history[:, i].numpy(), color=colors[i],
+           label=f"Arm {i} (true={true_rewards[i]:.1f})", linewidth=1.5,
+       )
+   axes[0].set_xlabel("Step"); axes[0].set_ylabel("P(arm)")
+   axes[0].set_title("Policy Evolution (REINFORCE)")
+   axes[0].legend(fontsize=8); axes[0].grid(alpha=0.3)
+
+   window = 50
+   smoothed = [
+       sum(reward_history[max(0, i - window) : i + 1]) / min(i + 1, window)
+       for i in range(len(reward_history))
+   ]
+   axes[1].plot(smoothed, color="#27ae60", linewidth=1.5)
+   axes[1].axhline(y=0.8, color="#e74c3c", linestyle="--", alpha=0.5, label="Best arm")
+   axes[1].set_xlabel("Step"); axes[1].set_ylabel("Avg Reward")
+   axes[1].set_title("Reward Over Time"); axes[1].legend()
+   axes[1].grid(alpha=0.3)
+   plt.tight_layout(); plt.show()
+   #+end_src
+
+   *JAX*
+
+   #+begin_src python
+   import jax
+   import jax.numpy as jnp
+   import matplotlib.pyplot as plt
+
+   # 5-armed bandit with different expected rewards
+   true_rewards = jnp.array([0.2, 0.5, 0.8, 0.3, 0.1])
+   n_arms = len(true_rewards)
+
+   # Policy: softmax over logits
+   logits = jnp.zeros(n_arms)
+   lr = 0.1
+   key = jax.random.PRNGKey(42)
+
+   policy_history = []
+   reward_history = []
+
+   for step in range(2000):
+       probs = jax.nn.softmax(logits)
+       policy_history.append(probs)
+
+       # Sample action
+       key, subkey = jax.random.split(key)
+       action = jax.random.choice(subkey, n_arms, p=probs)
+
+       # Get reward (Bernoulli)
+       key, subkey = jax.random.split(key)
+       reward = float(jax.random.uniform(subkey) < true_rewards[action])
+       reward_history.append(reward)
+
+       # REINFORCE update
+       # grad log pi(a) = e_a - probs (for softmax parameterisation)
+       grad_log_pi = -probs.at[action].add(1.0)  # one-hot(a) - probs
+       logits = logits + lr * reward * grad_log_pi
+
+   policy_history = jnp.stack(policy_history)
+
+   fig, axes = plt.subplots(1, 2, figsize=(12, 4))
+   colors = ['#3498db', '#e74c3c', '#27ae60', '#9b59b6', '#f39c12']
+   for i in range(n_arms):
+       axes[0].plot(policy_history[:, i], color=colors[i],
+                    label=f'Arm {i} (true={true_rewards[i]:.1f})', linewidth=1.5)
+   axes[0].set_xlabel("Step"); axes[0].set_ylabel("P(arm)")
+   axes[0].set_title("Policy Evolution (REINFORCE)")
+   axes[0].legend(fontsize=8); axes[0].grid(alpha=0.3)
+
+   # Smoothed reward
+   window = 50
+   smoothed = [sum(reward_history[max(0,i-window):i+1])/min(i+1,window)
+               for i in range(len(reward_history))]
+   axes[1].plot(smoothed, color='#27ae60', linewidth=1.5)
+   axes[1].axhline(y=0.8, color='#e74c3c', linestyle='--', alpha=0.5, label='Best arm')
+   axes[1].set_xlabel("Step"); axes[1].set_ylabel("Avg Reward")
+   axes[1].set_title("Reward Over Time"); axes[1].legend()
+   axes[1].grid(alpha=0.3)
+   plt.tight_layout(); plt.show()
+   #+end_src
+
+   *Jacobi (Rust)*
+
+   #+begin_src rust
+   use jacobi::io::plot::Figure;
+   use jacobi::prelude::*;
+
+   fn main() -> Result<()> {
+       manual_seed(42);
+       let true_rewards = Tensor::from_f32(&[0.2, 0.5, 0.8, 0.3, 0.1], &[5]);
+       let n_arms = 5usize;
+       let n_steps = 2000usize;
+       let lr = 0.1;
+
+       // Pre-sample uniform draws for Bernoulli bandit rewards and run REINFORCE via scan
+       let reward_u = Tensor::rand(&[n_steps]);
+       let (final_logits, policy_history) =
+           scan(&reward_u, Tensor::zeros(&[n_arms]), |logits, u| {
+               let probs = logits.softmax();
+               let action = logits.sample().reshape(&[1]);
+               let p_win = true_rewards.take(&action).squeeze(0);
+               let reward = u.lt(&p_win).where_scalars(1.0, 0.0);
+               let grad_log_pi = action.one_hot(n_arms).squeeze(0) - &probs;
+               let next_logits = &logits + (&grad_log_pi * &reward * lr);
+               (next_logits, probs)
+           });
+
+       println!("Final arm probabilities: {:?}", final_logits.softmax().to_vec_f32()?);
+
+       let steps = Tensor::arange(0.0, n_steps as f64, 1.0);
+       let mut fig = Figure::new()
+           .title("Policy Evolution (REINFORCE)")
+           .xlabel("Step")
+           .ylabel("P(arm)");
+       for i in 0..n_arms {
+           let arm_probs = policy_history.slice_axis(1, i, i + 1).squeeze(1);
+           fig = fig.plot(&steps, &arm_probs, Some(&format!("Arm {i}")))?;
+       }
+       fig.save_svg("reinforce_policy.svg")?;
+       Ok(())
+   }
+   #+end_src

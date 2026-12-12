@@ -1,0 +1,729 @@
+* Brain-Machine Interfaces
+:PROPERTIES:
+:CUSTOM_ID: brain-machine-interfaces
+:END:
+/A brain-machine interface builds a direct digital bridge between living neural tissue and external computers, translating faint electrical patterns into movement, speech, and sensation. Closing chapter 12, this section traces the physics of neural recording, the signal processing and deep decoding models that turn thoughts into words, the challenge of long-term biological drift, and the ethics of human-AI symbiosis./
+
+** Closing the Bridge Between Living Cortex and Silicon
+:PROPERTIES:
+:CUSTOM_ID: closing-the-bridge-between-living-cortex-and-silicon
+:END:
+- Think about how astonishingly slow your natural output channels are compared with the richness of your inner mind. Right now, billions of cortical neurons are weaving memories, visual imagery, and subtle grammatical choices in parallel, yet to share a single idea with a computer you have to funnel everything through clumsy mechanical fingers tapping keys or vocal cords vibrating air.
+
+- A *Brain-Machine Interface (BCI)* bypasses muscles and peripheral nerves entirely, establishing a direct electronic communication pathway between living brain tissue and a digital processor. In chapter 12 (NeuroAI), we studied how biological neurons fire discrete action potentials and coordinate across low-dimensional neural manifolds. A BCI puts that exact theory into physical practice, listening to live cortical populations in real time and, in bidirectional systems, writing structured sensory information back into the brain.
+
+- Today's most transformative BCIs are deeply humane medical technologies. For a person living with amyotrophic lateral sclerosis (ALS), a brainstem stroke, or high spinal cord injury, motor cortex often remains vibrantly alive even when the pathways down to the hands or tongue have been severed. By reading intended hand movements or attempted speech directly from cortex, clinical BCIs are already helping paralysed individuals type emails, steer robotic arms, and speak fluidly again through synthesised voices.
+
+** The Recording Spectrum and the Physics of Signal vs Invasiveness
+:PROPERTIES:
+:CUSTOM_ID: the-recording-spectrum-and-the-physics-of-signal-vs-invasiveness
+:END:
+- Every hardware decision in BCI engineering collides with one stubborn law of physics. Individual cortical neurons emit tiny electrical currents measured in microvolts, and the human skull is a thick, electrically resistive shield that smears and attenuates those signals before they ever reach the outside world.
+
+[[../images/bci_recording_spectrum.svg]]
+
+- Imagine trying to follow a quiet conversation inside a concert hall while pressing your ear against the brick wall outside. You can tell when the whole audience cheers or claps in rhythm, yet you can never pick out one person's whispered sentence. Moving electrodes closer to the neurons sharpens the signal dramatically, yet each millimetre inward increases surgical complexity and biological risk. This creates three distinct tiers along the BCI recording spectrum.
+
+  - *Non-invasive interfaces (EEG, fNIRS, MEG)*. Electroencephalography (*EEG*) places metal sensors on the scalp to measure summed electrical potentials from tens of millions of synchronously active neurons. Functional near-infrared spectroscopy (*fNIRS*) shines gentle infrared light through the scalp to track slow blood-oxygenation changes, while magnetoencephalography (*MEG*) uses ultra-sensitive magnetometers in magnetically shielded rooms to measure tiny neural magnetic fields. Non-invasive headsets require zero surgery and excel at tracking sleep stages, epileptic rhythms, and coarse attention states, yet spatial blurring across centimetres and low signal bandwidth (typically below \(40\text{--}100\,\text{Hz}\)) make rapid, high-precision speech or dexterous finger decoding notoriously difficult.
+  - *Semi-invasive interfaces (ECoG and endovascular Stentrodes)*. Electrocorticography (*ECoG*) lays a thin, flexible sheet of electrodes directly on the surface of the brain beneath the skull without piercing cortical tissue. Because the skull barrier is gone, ECoG cleanly captures millimetre-scale population activity up to \(200\,\text{Hz}\). Even more ingeniously, the *Stentrode* threads a tiny mesh of electrodes through a blood vessel in the neck up into the superior sagittal sinus next to motor cortex, much like a cardiac stent, achieving intracranial signal quality without open-skull craniotomy.
+  - *Invasive intracortical microelectrodes*. To hear individual neurons speak, probes must sit within tens of micrometres of living cell bodies inside the cortex. The clinical workhorse for two decades has been the *Utah array*, a rigid four-millimetre silicon bed of roughly \(100\) sharp needles that has powered landmark human cursor and speech trials. Newer designs such as *Neuralink's flexible polymer threads* shrink each electrode to a width thinner than a human hair and stitch thousands of recording channels into cortex using surgical robots, allowing probes to sway gently as the brain pulses with every heartbeat.
+
+- Even the finest intracortical implant faces a fierce biological opponent called *biocompatibility*. Living brain tissue is as soft as warm tofu, whereas silicon is orders of magnitude stiffer. Microscopic mechanical mismatch triggers the brain's resident immune cells (microglia and astrocytes) to wrap the foreign electrode in an insulating sheath of *glial scarring*, gradually dimming recorded spike amplitudes over months and years. Minimising probe stiffness and footprint remains one of the grand materials-science challenges of modern neurotechnology.
+
+** Neural Signal Acquisition and Preprocessing
+:PROPERTIES:
+:CUSTOM_ID: neural-signal-acquisition-and-preprocessing
+:END:
+- Raw voltage streaming off an intracortical electrode at \(30\,\text{kHz}\) (thirty thousand samples every second per channel) looks at first glance like chaotic radio static. Buried inside that single wire are two complementary biological signals, which engineers separate using the exact digital signal processing (DSP) and spectral filtering tools introduced in chapter 09.
+
+  - *Action potentials (spikes)*. Passing the \(30\,\text{kHz}\) trace through a high-pass filter above \(300\,\text{Hz}\) strips away slow baseline waves and reveals sharp \(1\,\text{ms}\) voltage dips whenever a nearby neuron fires. A *threshold detector* (often set at \(-4.5\) times the background noise standard deviation) snips out each spike waveform. Because one electrode tip can overhear two or three neighbouring neurons at once, *spike sorting* projects those tiny \(1\,\text{ms}\) waveforms onto their top principal components (PCA from chapter 02) and clusters distinct waveform shapes into separate single units. In high-channel clinical BCIs, decoders often skip fragile spike sorting and simply count *threshold crossings* per \(20\,\text{ms}\) bin, which turns out to be remarkably fast and robust.
+  - *Local Field Potentials (LFPs)*. Low-pass filtering the exact same wire below \(300\,\text{Hz}\) captures the collective synaptic hum of thousands of surrounding cells. Breaking LFPs into frequency bands via the Fourier transform (chapter 09) exposes rich physiological rhythms, including *delta* (\(1\text{--}4\,\text{Hz}\), deep sleep), *theta* (\(4\text{--}8\,\text{Hz}\), memory and navigation), *alpha and mu* (\(8\text{--}13\,\text{Hz}\), idling visual and motor cortex), *beta* (\(13\text{--}30\,\text{Hz}\), movement suppression and posture), and especially *high-gamma* (\(70\text{--}200\,\text{Hz}\)), whose power tracks local population firing rate so faithfully that ECoG speech BCIs rely on it heavily.
+
+- Before any neural decoder sees the features, rigorous *artefact rejection* must scrub away non-brain contamination. Power sockets inject relentless \(50\,\text{Hz}\) or \(60\,\text{Hz}\) sinusoidal hum (removed with narrow notch filters), jaw clenching and eye blinks swamp scalp EEG with millivolt muscle bursts, and head motion shakes electrode cables. *Common average referencing* subtracts the instantaneous mean across all channels to cancel shared electrical interference, while blind source separation methods like Independent Component Analysis isolate and delete blink components cleanly.
+
+** Neural Decoding Architectures
+:PROPERTIES:
+:CUSTOM_ID: neural-decoding-architectures
+:END:
+- Once cleaned spike counts or high-gamma features arrive every \(10\text{--}20\,\text{ms}\), a *neural decoder* translates those living electrical patterns into continuous motor commands or discrete words. Over the past twenty years, decoding architectures have evolved from elegant linear state-space models to deep sequence networks.
+
+[[../images/bci_neural_decoding_loop.svg]]
+
+*** Classical Motor Decoding with Wiener and Kalman Filters
+:PROPERTIES:
+:CUSTOM_ID: classical-motor-decoding-with-wiener-and-kalman-filters
+:END:
+- Suppose a paralysed user imagines moving a computer mouse toward an icon on screen. The simplest classical approach is a *Wiener filter*, which predicts cursor velocity \(\hat{\mathbf{v}}_t\) as a linear combination of recent neural firing vectors across the past \(L\) time bins, fitted via ordinary least squares (chapter 02). Wiener filters are blisteringly fast, yet because neural spikes are noisy, the decoded cursor tends to jitter wildly.
+
+- A *Kalman filter* solves that jitter by combining two complementary pieces of knowledge (the same Bayesian state-estimation logic behind robotics in chapter 14). First, a *state transition model* encodes the physical prior that human hands move smoothly rather than teleporting randomly. Second, a *linear observation model* maps intended kinematic state \(\mathbf{x}_t\) (position, velocity, and bias) to expected neural firing rates \(\mathbf{y}_t\).
+
+\[\mathbf{x}_t = A \mathbf{x}_{t-1} + \mathbf{w}_t, \qquad \mathbf{y}_t = C \mathbf{x}_t + \mathbf{v}_t\]
+
+- Here \(\mathbf{w}_t \sim \mathcal{N}(0, Q)\) is process noise and \(\mathbf{v}_t \sim \mathcal{N}(0, R)\) is neural observation noise. At every \(20\,\text{ms}\) tick, the Kalman filter predicts where the cursor should coast next, compares the predicted neural firing \(C\hat{\mathbf{x}}_{t|t-1}\) against the actual spikes \(\mathbf{y}_t\) arriving from motor cortex, and blends the two using the optimal *Kalman gain* \(K_t\). The result is a buttery-smooth 2D or 3D cursor that patients can learn to steer accurately within minutes.
+
+*** Deep Sequence Decoders for Imagined Handwriting and Speech
+:PROPERTIES:
+:CUSTOM_ID: deep-sequence-decoders-for-imagined-handwriting-and-speech
+:END:
+- Pointing at letters on an on-screen keyboard tops out around \(10\text{--}15\) words per minute. To unlock natural human communication speed, modern clinical BCIs decode richer, higher-dimensional motor intentions directly using recurrent neural networks (*GRUs* and *RNNs*) and *Transformers*.
+
+- In a landmark 2021 demonstration by Willett and colleagues, a paralysed participant simply imagined holding a pen and writing letters on paper. Because each letter traces a distinct curved trajectory, the motor cortex generated wildly separable spatiotemporal patterns, allowing an RNN decoder to type at \(90\) characters per minute. Even more dramatically, recent speech BCIs record from ventral speech motor cortex while a participant silently attempts to speak full sentences, decoding articulatory commands at *\(60\text{--}80\) words per minute* (approaching half the speed of natural conversation).
+
+- Two machine-learning pillars from earlier chapters make these speech decoders work so accurately.
+
+  - *Connectionist Temporal Classification (CTC) loss*. Nobody speaks at robotic metronome speed, and we have no millisecond-by-millisecond labels telling us exactly when a silent speaker started the phoneme "s" inside an imagined sentence. Just as in automatic speech recognition (chapter 10), the RNN outputs a probability distribution over phonemes plus a special blank token at every \(20\,\text{ms}\) frame, and *CTC loss* sums over all valid monotonic alignments automatically during training.
+  - *Language model rescoring*. Raw neural recordings remain noisy, so the decoder might hesitate between two similar-sounding phoneme sequences like "wreck a nice beach" and "recognise speech". Passing the top beam-search candidates through a modern statistical or neural *language model* (chapter 07) scores each sentence by linguistic plausibility, slicing word error rates in half and turning noisy neural phonemes into crisp, conversational English.
+
+** Non-Stationarity, Drift, and Manifold Alignment
+:PROPERTIES:
+:CUSTOM_ID: non-stationarity-drift-and-manifold-alignment
+:END:
+- Here is the secret frustration that kept early BCIs trapped inside university labs. A linear or deep decoder trained carefully on Monday morning often performs noticeably worse by Thursday afternoon, and can fail completely a month later.
+
+- This breakdown happens because living brains are *non-stationary*. Microscopic shifts of just twenty micrometres between an electrode tip and neighbouring cells (*electrode micromotion*), slow glial encapsulation, and natural synaptic plasticity mean that channel \(42\) gradually stops listening to Neuron A and starts picking up Neuron B. From the decoder's naive viewpoint, someone secretly scrambled the wiring overnight!
+
+- Remarkably, the neural manifold discovery we met earlier in this chapter provides an elegant mathematical escape. Even as individual recorded neurons come and go across weeks, the population's collective activity still lives on the exact same low-dimensional *neural manifold*, merely viewed from a slightly rotated camera angle.
+
+- Imagine watching a dancer perform the same waltz on Day 0 and Day 30, except someone moved your tripod slightly to the left on Day 30. You do not need to re-learn what a waltz is from scratch. You only need to find the rigid rotation matrix \(R\) that aligns Day 30's latent trajectories \(\mathbf{Z}_k \in \mathbb{R}^{T \times d}\) back onto Day 0's reference manifold \(\mathbf{Z}_0 \in \mathbb{R}^{T \times d}\). This is the classic *orthogonal Procrustes problem*.
+
+\[\min_{R^\top R = I} \; \bigl\| \mathbf{Z}_k R - \mathbf{Z}_0 \bigr\|_F^2\]
+
+- Computing the Singular Value Decomposition (chapter 02) of the cross-covariance matrix \(\mathbf{Z}_k^\top \mathbf{Z}_0 = U \Sigma V^\top\) yields the globally optimal rotation in one closed-form line, \(R^\star = U V^\top\). Closely related methods use *Canonical Correlation Analysis (CCA)* or unsupervised distribution matching to realign manifolds automatically during everyday use, keeping a fixed decoder accurate for months without forcing patients through tedious daily calibration drills.
+
+** Bidirectional BCIs and Neural Stimulation
+:PROPERTIES:
+:CUSTOM_ID: bidirectional-bcis-and-neural-stimulation
+:END:
+- Reading commands out of motor cortex is only half of how a healthy body interacts with the world. Try picking up a fragile paper coffee cup when your fingertips are completely numb from winter cold. Without instant tactile feedback telling you how hard you are squeezing, you either crush the cup or drop it.
+
+- *Bidirectional BCIs* close the sensory loop by both reading neural intent and writing information directly back into the brain via tiny, charge-balanced electrical pulses.
+
+  - *Intracortical Microstimulation (ICMS)*. When pressure sensors embedded in the fingertips of a robotic prosthetic hand touch an object, the BCI translates force measurements into microampere pulse trains delivered to *primary somatosensory cortex (S1)*. Participants report genuine, localised feelings of taps, pressure, and even surface texture seeming to come directly from their paralysed fingers, cutting object-grasping times nearly in half.
+  - *Closed-loop Deep Brain Stimulation (DBS)*. Traditional open-loop brain pacemakers for Parkinson's disease fire continuous electrical pulses twenty-four hours a day, draining implanted batteries and occasionally causing speech or mood side effects. Modern *adaptive closed-loop DBS* continuously listens for pathological beta-band oscillation bursts in the basal ganglia (or early pre-seizure signatures in drug-resistant epilepsy) and delivers targeted stimulation only at the exact second it is needed.
+
+- Crucially, once a BCI runs in a closed loop, something extraordinary happens. Not only does the AI decoder adapt to the user, the living brain adapts to the decoder through neuroplasticity! Over days of practice, motor cortex neurons subtly reshape their tuning curves to make the prosthetic arm or cursor easier to drive, forming a genuine *co-adaptive partnership* between biological and artificial intelligence.
+
+** Ethics, Neural Privacy, and the Horizon of Human-AI Symbiosis
+:PROPERTIES:
+:CUSTOM_ID: ethics-neural-privacy-and-the-horizon-of-human-ai-symbiosis
+:END:
+- Because neural signals sit right at the source of human perception, intention, and emotion, BCIs raise ethical questions deeper than any previous computing device. A smartphone sees what you choose to type, whereas a high-bandwidth neural implant could potentially glimpse fatigue, stress, subconscious bias, or unspoken inner speech before you ever decide to share it.
+
+- Protecting human dignity in the age of neurotechnology rests on four emerging ethical commitments.
+
+  - *Neural privacy and cognitive liberty*. Scholars and legal advocates increasingly argue for explicit *neurorights*, establishing that raw brain recordings belong strictly to the individual, should be processed on-device whenever possible, and can never be mined for advertising, workplace surveillance, or coercive interrogation.
+  - *Agency and authorship*. When a language model helps autocomplete a paralysed speaker's noisy neural phonemes, the system must stay scrupulously transparent and faithful to the user's true intent rather than subtly steering their voice toward generic corporate phrasing.
+  - *Long-term stewardship and right to repair*. Unlike a forgotten app on your phone, a neural implant sits inside a human skull. Early real-world tragedies where medical startups went bankrupt and left patients with unsupported, unmaintained retinal or neural hardware prove that clinical implants require binding long-term maintenance funds and open hardware/software standards.
+  - *Equitable access*. Restorative neurotechnology should lift people living with paralysis, blindness, and neurological disease across every income bracket rather than widening inequality into a biological divide.
+
+- Stepping back across all six sections of NeuroAI, it is worth pausing to appreciate how tightly neuroscience and artificial intelligence now reinforce one another. From single spiking neurons and cortical hierarchies to representational alignment, biologically plausible plasticity, active inference, and gentle bidirectional neural bridges, studying the living brain gives us deeper blueprints for intelligent machines while modern AI gives us sharper lenses for healing injury and understanding ourselves. In the next two chapters, we carry those lessons straight into unified *Multimodal Learning* (chapter 13) and physically embodied *Autonomous Systems* (chapter 14).
+
+** Take-Home
+:PROPERTIES:
+:CUSTOM_ID: take-home
+:END:
+- Brain-machine interfaces create a direct electronic bridge between living cortex and computers, turning motor intentions into movement or speech and restoring lost independence for people with severe paralysis.
+- The skull blurs and damps faint microvolt neural signals, imposing a fundamental tradeoff from safe, coarse non-invasive scalp EEG through semi-invasive ECoG and endovascular Stentrodes down to high-bandwidth \(30\,\text{kHz}\) intracortical arrays that face surgical risk and glial scarring.
+- Digital signal processing splits a single \(30\,\text{kHz}\) electrode trace into discrete action potentials (spikes) above \(300\,\text{Hz}\) and local field potential rhythms (especially high-gamma \(70\text{--}200\,\text{Hz}\)) below \(300\,\text{Hz}\), after scrubbing mains hum and motion artefacts.
+- Smooth cursor control relies on state-space Kalman filters, while modern speech BCIs achieve \(60\text{--}80\) words per minute by pairing deep sequence decoders (RNNs and Transformers trained with CTC loss) with language model rescoring.
+- Because electrode micromotion shifts recorded units over time, long-term BCIs align drifting recordings onto stable low-dimensional neural manifolds via Procrustes or CCA, while bidirectional stimulation closes the sensory loop and demands fierce protection of neural privacy and cognitive liberty.
+
+** Coding Tasks (use CoLab or notebook)
+:PROPERTIES:
+:CUSTOM_ID: coding-tasks-use-colab-or-notebook
+:END:
+1. Simulate a synthetic high-rate neural electrode recording containing action potentials from two nearby pyramidal neurons buried in background noise. Detect spikes via amplitude thresholding, extract \(1\,\text{ms}\) snippets around each event, and run *SVD/PCA spike sorting* to separate the two neurons cleanly.
+
+   *PyTorch*
+
+   #+begin_src python
+   import torch
+   import matplotlib.pyplot as plt
+
+   torch.manual_seed(10)
+   fs, n_samples, win = 30000.0, 7500, 30  # 0.25 s at 30 kHz, 1 ms window
+   t_w = torch.linspace(0.0, 1.0, win)
+   template_a = -4.2 * torch.exp(-((t_w - 0.35) / 0.10) ** 2) + 1.8 * torch.exp(-((t_w - 0.65) / 0.16) ** 2)
+   template_b = -2.8 * torch.exp(-((t_w - 0.32) / 0.14) ** 2) + 2.6 * torch.exp(-((t_w - 0.60) / 0.14) ** 2)
+
+   spike_starts = list(range(80, n_samples - 80, 140))
+   true_labels = (torch.rand(len(spike_starts)) > 0.5).long()
+   amp_jitter = 1.0 + 0.08 * torch.randn(len(spike_starts))
+
+   trace = 0.45 * torch.randn(n_samples)
+   for idx, start in enumerate(spike_starts):
+       tmpl = template_a if true_labels[idx].item() == 0 else template_b
+       trace[start : start + win] += tmpl * amp_jitter[idx]
+
+   # Threshold crossing detection and 1 ms waveform extraction
+   noise_std = (torch.median(torch.abs(trace)) / 0.6745).item()
+   thresh = -4.0 * noise_std
+   below = trace < thresh
+   snippets, i = [], 15
+   while i < n_samples - 20:
+       if bool(below[i]):
+           trough = i + int(torch.argmin(trace[i : i + 15]))
+           if trough >= 10 and trough + 20 <= n_samples:
+               snippets.append(trace[trough - 10 : trough + 20])
+           i = trough + 30
+       else:
+           i += 1
+
+   W = torch.stack(snippets, dim=0)
+   W_c = W - W.mean(dim=0, keepdim=True)
+   _, _, Vt = torch.linalg.svd(W_c, full_matrices=False)
+   Z_pca = W_c @ Vt[:2].T
+
+   # Two-means clustering in PC1-PC2 space
+   c0, c1 = Z_pca[0].clone(), Z_pca[1].clone()
+   for _ in range(15):
+       assign = (((Z_pca - c1) ** 2).sum(dim=1) < ((Z_pca - c0) ** 2).sum(dim=1)).float()
+       c0 = (Z_pca * (1.0 - assign).unsqueeze(1)).sum(dim=0) / (1.0 - assign).sum().clamp_min(1.0)
+       c1 = (Z_pca * assign.unsqueeze(1)).sum(dim=0) / assign.sum().clamp_min(1.0)
+
+   print(f"Detected {W.shape[0]} spikes (planted {len(spike_starts)}), noise std: {noise_std:.2f}")
+
+   fig, axes = plt.subplots(1, 2, figsize=(11, 3.8))
+   axes[0].plot(torch.arange(1500) / fs * 1000.0, trace[:1500], color="#3498db", lw=0.9)
+   axes[0].axhline(thresh, color="#e74c3c", ls="--", lw=1.2, label="Threshold")
+   axes[0].set_title("Simulated 30 kHz Voltage Trace (First 50 ms)"); axes[0].set_xlabel("Time (ms)"); axes[0].set_ylabel("Voltage"); axes[0].legend()
+   axes[1].scatter(Z_pca[assign == 0, 0], Z_pca[assign == 0, 1], color="#9b59b6", alpha=0.75, label="Unit 1")
+   axes[1].scatter(Z_pca[assign == 1, 0], Z_pca[assign == 1, 1], color="#27ae60", alpha=0.75, label="Unit 2")
+   axes[1].set_title("PCA Spike Sorting Clusters"); axes[1].set_xlabel("PC 1"); axes[1].set_ylabel("PC 2"); axes[1].legend()
+   plt.tight_layout(); plt.show()
+   #+end_src
+
+   *JAX*
+
+   #+begin_src python
+   import jax
+   import jax.numpy as jnp
+   import matplotlib.pyplot as plt
+
+   key = jax.random.PRNGKey(10)
+   fs, n_samples, win = 30000.0, 7500, 30  # 0.25 s at 30 kHz, 1 ms window
+   t_w = jnp.linspace(0.0, 1.0, win)
+   template_a = -4.2 * jnp.exp(-((t_w - 0.35) / 0.10) ** 2) + 1.8 * jnp.exp(-((t_w - 0.65) / 0.16) ** 2)
+   template_b = -2.8 * jnp.exp(-((t_w - 0.32) / 0.14) ** 2) + 2.6 * jnp.exp(-((t_w - 0.60) / 0.14) ** 2)
+
+   # Assemble planted spikes functionally via concatenated segments
+   key, k_noise, k_lbl, k_amp = jax.random.split(key, 4)
+   spike_starts = list(range(80, n_samples - 80, 140))
+   true_labels = (jax.random.uniform(k_lbl, (len(spike_starts),)) > 0.5).astype(jnp.int32)
+   amp_jitter = 1.0 + 0.08 * jax.random.normal(k_amp, (len(spike_starts),))
+
+   segments, cursor = [], 0
+   for idx, start in enumerate(spike_starts):
+       if start > cursor:
+           segments.append(jnp.zeros(start - cursor))
+       tmpl = template_a if int(true_labels[idx]) == 0 else template_b
+       segments.append(tmpl * amp_jitter[idx])
+       cursor = start + win
+   if cursor < n_samples:
+       segments.append(jnp.zeros(n_samples - cursor))
+   trace = 0.45 * jax.random.normal(k_noise, (n_samples,)) + jnp.concatenate(segments)
+
+   # Threshold crossing detection and 1 ms waveform extraction
+   noise_std = float(jnp.median(jnp.abs(trace)) / 0.6745)
+   thresh = -4.0 * noise_std
+   below = trace < thresh
+   snippets, i = [], 15
+   while i < n_samples - 20:
+       if bool(below[i]):
+           trough = i + int(jnp.argmin(trace[i:i + 15]))
+           if trough >= 10 and trough + 20 <= n_samples:
+               snippets.append(trace[trough - 10:trough + 20])
+           i = trough + 30
+       else:
+           i += 1
+
+   W = jnp.stack(snippets, axis=0)
+   W_c = W - jnp.mean(W, axis=0, keepdims=True)
+   _, _, Vt = jnp.linalg.svd(W_c, full_matrices=False)
+   Z_pca = jnp.dot(W_c, Vt[:2].T)
+
+   # Two-means clustering in PC1-PC2 space
+   c0, c1 = Z_pca[0], Z_pca[1]
+   for _ in range(15):
+       assign = (jnp.sum((Z_pca - c1) ** 2, axis=1) < jnp.sum((Z_pca - c0) ** 2, axis=1)).astype(jnp.float32)
+       c0 = jnp.sum(Z_pca * (1.0 - assign)[:, None], axis=0) / jnp.maximum(jnp.sum(1.0 - assign), 1.0)
+       c1 = jnp.sum(Z_pca * assign[:, None], axis=0) / jnp.maximum(jnp.sum(assign), 1.0)
+
+   print(f"Detected {W.shape[0]} spikes (planted {len(spike_starts)}), noise std: {noise_std:.2f}")
+
+   fig, axes = plt.subplots(1, 2, figsize=(11, 3.8))
+   axes[0].plot(jnp.arange(1500) / fs * 1000.0, trace[:1500], color="#3498db", lw=0.9)
+   axes[0].axhline(thresh, color="#e74c3c", ls="--", lw=1.2, label="Threshold")
+   axes[0].set_title("Simulated 30 kHz Voltage Trace (First 50 ms)"); axes[0].set_xlabel("Time (ms)"); axes[0].set_ylabel("Voltage"); axes[0].legend()
+   axes[1].scatter(Z_pca[assign == 0, 0], Z_pca[assign == 0, 1], color="#9b59b6", alpha=0.75, label="Unit 1")
+   axes[1].scatter(Z_pca[assign == 1, 0], Z_pca[assign == 1, 1], color="#27ae60", alpha=0.75, label="Unit 2")
+   axes[1].set_title("PCA Spike Sorting Clusters"); axes[1].set_xlabel("PC 1"); axes[1].set_ylabel("PC 2"); axes[1].legend()
+   plt.tight_layout(); plt.show()
+   #+end_src
+
+   *Jacobi (Rust)*
+
+   #+begin_src rust
+   use jacobi::io::plot::Figure;
+   use jacobi::prelude::*;
+
+   fn main() -> Result<()> {
+       manual_seed(10);
+       let (n_samples, win) = (7500usize, 30usize);
+       let t_w = Tensor::linspace(0.0, 1.0, win);
+       let tmpl_a = (-((&t_w - 0.35) / 0.10).powf(2.0)).exp() * -4.2
+           + (-((&t_w - 0.65) / 0.16).powf(2.0)).exp() * 1.8;
+       let tmpl_b = (-((&t_w - 0.32) / 0.14).powf(2.0)).exp() * -2.8
+           + (-((&t_w - 0.60) / 0.14).powf(2.0)).exp() * 2.6;
+
+       let a_vec = tmpl_a.to_vec_f32()?;
+       let b_vec = tmpl_b.to_vec_f32()?;
+       let mut trace_vec = (Tensor::randn(&[n_samples]) * 0.45).to_vec_f32()?;
+       let spike_starts: Vec<usize> = (80..(n_samples - 80)).step_by(140).collect();
+       let labels = Tensor::rand(&[spike_starts.len()]).gt_scalar(0.5).to_vec_i32()?;
+       let jitter = (Tensor::randn(&[spike_starts.len()]) * 0.08 + 1.0).to_vec_f32()?;
+
+       for ((&start, &lbl), &amp) in spike_starts.iter().zip(&labels).zip(&jitter) {
+           let tmpl = if lbl == 0 { &a_vec } else { &b_vec };
+           for k in 0..win {
+               trace_vec[start + k] += tmpl[k] * amp;
+           }
+       }
+       let trace = Tensor::from_f32(&trace_vec, &[n_samples]);
+
+       // Robust median absolute deviation noise estimate
+       let noise_std = trace.abs().sort().index((n_samples / 2) as isize).item()? / 0.6745;
+       let thresh = -4.0 * noise_std;
+
+       let mut snippets = Vec::new();
+       let mut i = 15usize;
+       while i < n_samples - 20 {
+           if trace_vec[i] < thresh {
+               let mut trough = i;
+               for k in i..(i + 15) {
+                   if trace_vec[k] < trace_vec[trough] {
+                       trough = k;
+                   }
+               }
+               if trough >= 10 && trough + 20 <= n_samples {
+                   snippets.extend_from_slice(&trace_vec[(trough - 10)..(trough + 20)]);
+               }
+               i = trough + 30;
+           } else {
+               i += 1;
+           }
+       }
+       let n_det = snippets.len() / win;
+       let w = Tensor::from_f32(&snippets, &[n_det, win]);
+       let w_c = &w - w.mean_axis(0).unsqueeze(0);
+       let (_u, _s, vt) = w_c.svd();
+       let z_pca = w_c.matmul(&vt.slice_axis(0, 0, 2).transpose());
+
+       // Two-means clustering in PC1-PC2 space
+       let (mut c0, mut c1) = (z_pca.index(0), z_pca.index(1));
+       for _ in 0..15 {
+           let d0 = (&z_pca - c0.unsqueeze(0)).powf(2.0).sum_axis(1);
+           let d1 = (&z_pca - c1.unsqueeze(0)).powf(2.0).sum_axis(1);
+           let assign = d1.lt(&d0).to_f32().unsqueeze(1);
+           c0 = (&z_pca * (1.0 - &assign)).sum_axis(0) / (1.0 - &assign).sum().max_scalar(1.0);
+           c1 = (&z_pca * &assign).sum_axis(0) / assign.sum().max_scalar(1.0);
+       }
+
+       println!("Detected {n_det} spikes (planted {}), noise std: {noise_std:.2}", spike_starts.len());
+       Figure::new()
+           .title("PCA Spike Sorting Clusters")
+           .xlabel("PC 1")
+           .ylabel("PC 2")
+           .scatter(
+               &z_pca.slice_axis(1, 0, 1).squeeze(1),
+               &z_pca.slice_axis(1, 1, 2).squeeze(1),
+               Some("Detected Spikes"),
+           )?
+           .save_svg("spike_sorting_pca.svg")?;
+
+       Ok(())
+   }
+   #+end_src
+
+2. Implement a *Kalman filter neural cursor decoder* from scratch. Simulate a smooth 2D reaching trajectory driving 40 cosine-tuned motor cortex neurons with noisy firing rates, compare raw instantaneous least-squares velocity decoding against recursive Kalman filtering, and inspect how much smoother and more accurate the decoded path becomes.
+
+   *PyTorch*
+
+   #+begin_src python
+   import math
+   import torch
+   import matplotlib.pyplot as plt
+
+   torch.manual_seed(21)
+   T, dt, n_neurons = 220, 0.05, 40
+   t = torch.arange(T, dtype=torch.float32) * dt
+   X_true = torch.stack([
+       torch.sin(0.9 * t), 0.65 * torch.sin(1.8 * t),
+       0.9 * torch.cos(0.9 * t), 1.17 * torch.cos(1.8 * t),
+   ], dim=1)
+
+   # 40 cosine-tuned motor cortex neurons observing velocity with Gaussian spike noise
+   pref = torch.rand(n_neurons) * (2.0 * math.pi)
+   C_true = torch.cat([
+       torch.zeros(n_neurons, 2),
+       torch.stack([torch.cos(pref), torch.sin(pref)], dim=1) * 1.4,
+   ], dim=1)
+   baseline = 2.0 + 0.5 * torch.randn(n_neurons)
+   Y_neural = baseline.unsqueeze(0) + X_true @ C_true.T + 0.95 * torch.randn(T, n_neurons)
+
+   # Calibrate C_hat and noise covariance R_hat on first 100 steps
+   split = 100
+   y_mean = Y_neural[:split].mean(dim=0, keepdim=True)
+   Y_cal, X_cal = Y_neural[:split] - y_mean, X_true[:split]
+   C_hat = Y_cal.T @ torch.linalg.pinv(X_cal.T)
+   resid = Y_cal - X_cal @ C_hat.T
+   R_hat = (resid.T @ resid) / split + 0.05 * torch.eye(n_neurons)
+
+   A = torch.tensor([[1.0, 0.0, dt, 0.0], [0.0, 1.0, 0.0, dt],
+                     [0.0, 0.0, 0.95, 0.0], [0.0, 0.0, 0.0, 0.95]])
+   Q = torch.diag(torch.tensor([1e-4, 1e-4, 0.03, 0.03]))
+
+   Y_test, X_test = Y_neural[split:] - y_mean, X_true[split:]
+   v_raw = Y_test @ torch.linalg.pinv(C_hat[:, 2:]).T
+   raw_pos = torch.cat([X_test[:1, :2], X_test[:1, :2] + torch.cumsum(dt * v_raw[1:], dim=0)], dim=0)
+
+   x_est, P_est, kf_states, I4 = X_test[0].clone(), 0.05 * torch.eye(4), [X_test[0]], torch.eye(4)
+   for k in range(1, len(Y_test)):
+       x_pred = A @ x_est
+       P_pred = A @ P_est @ A.T + Q
+       K = P_pred @ C_hat.T @ torch.linalg.inv(C_hat @ P_pred @ C_hat.T + R_hat)
+       x_est = x_pred + K @ (Y_test[k] - C_hat @ x_pred)
+       P_est = (I4 - K @ C_hat) @ P_pred
+       kf_states.append(x_est)
+   kf_states = torch.stack(kf_states, dim=0)
+
+   mse_raw = ((raw_pos - X_test[:, :2]) ** 2).mean().item()
+   mse_kf = ((kf_states[:, :2] - X_test[:, :2]) ** 2).mean().item()
+   print(f"Cursor MSE -> Raw Decoder: {mse_raw:.4f}, Kalman Filter: {mse_kf:.4f}")
+
+   plt.figure(figsize=(6.8, 4.6))
+   plt.plot(X_test[:, 0], X_test[:, 1], color="#333", lw=2.5, label="True Path")
+   plt.plot(raw_pos[:, 0], raw_pos[:, 1], color="#e74c3c", lw=1.3, alpha=0.75, label=f"Raw (MSE={mse_raw:.3f})")
+   plt.plot(kf_states[:, 0], kf_states[:, 1], color="#27ae60", lw=2.2, label=f"Kalman (MSE={mse_kf:.3f})")
+   plt.title("Neural Cursor Decoding From 40 Noisy Motor Neurons"); plt.xlabel("Cursor X"); plt.ylabel("Cursor Y")
+   plt.legend(); plt.tight_layout(); plt.show()
+   #+end_src
+
+   *JAX*
+
+   #+begin_src python
+   import jax
+   import jax.numpy as jnp
+   import matplotlib.pyplot as plt
+
+   key = jax.random.PRNGKey(21)
+   T, dt, n_neurons = 220, 0.05, 40
+   t = jnp.arange(T) * dt
+   X_true = jnp.stack([jnp.sin(0.9 * t), 0.65 * jnp.sin(1.8 * t),
+                       0.9 * jnp.cos(0.9 * t), 1.17 * jnp.cos(1.8 * t)], axis=1)
+
+   # 40 cosine-tuned motor cortex neurons observing velocity with Gaussian spike noise
+   key, k_pref, k_base, k_noise = jax.random.split(key, 4)
+   pref = jax.random.uniform(k_pref, (n_neurons,), minval=0.0, maxval=2.0 * jnp.pi)
+   C_true = jnp.concatenate([jnp.zeros((n_neurons, 2)),
+                             jnp.stack([jnp.cos(pref), jnp.sin(pref)], axis=1) * 1.4], axis=1)
+   baseline = 2.0 + 0.5 * jax.random.normal(k_base, (n_neurons,))
+   Y_neural = baseline[None, :] + jnp.dot(X_true, C_true.T) + 0.95 * jax.random.normal(k_noise, (T, n_neurons))
+
+   # Calibrate linear observation matrix C_hat and noise covariance R_hat on first 100 steps
+   split = 100
+   y_mean = jnp.mean(Y_neural[:split], axis=0, keepdims=True)
+   Y_cal, X_cal = Y_neural[:split] - y_mean, X_true[:split]
+   C_hat = jnp.dot(Y_cal.T, jnp.linalg.pinv(X_cal.T))
+   resid = Y_cal - jnp.dot(X_cal, C_hat.T)
+   R_hat = jnp.dot(resid.T, resid) / split + 0.05 * jnp.eye(n_neurons)
+
+   A = jnp.array([[1.0, 0.0, dt, 0.0], [0.0, 1.0, 0.0, dt],
+                  [0.0, 0.0, 0.95, 0.0], [0.0, 0.0, 0.0, 0.95]])
+   Q = jnp.diag(jnp.array([1e-4, 1e-4, 0.03, 0.03]))
+
+   Y_test, X_test = Y_neural[split:] - y_mean, X_true[split:]
+   v_raw = jnp.dot(Y_test, jnp.linalg.pinv(C_hat[:, 2:]).T)
+   raw_pos = [X_test[0, :2]]
+   for k in range(1, len(Y_test)):
+       raw_pos.append(raw_pos[-1] + dt * v_raw[k])
+   raw_pos = jnp.stack(raw_pos, axis=0)
+
+   x_est, P_est, kf_states, I4 = X_test[0], 0.05 * jnp.eye(4), [X_test[0]], jnp.eye(4)
+   for k in range(1, len(Y_test)):
+       x_pred = jnp.dot(A, x_est)
+       P_pred = jnp.dot(jnp.dot(A, P_est), A.T) + Q
+       K = jnp.dot(jnp.dot(P_pred, C_hat.T), jnp.linalg.inv(jnp.dot(jnp.dot(C_hat, P_pred), C_hat.T) + R_hat))
+       x_est = x_pred + jnp.dot(K, Y_test[k] - jnp.dot(C_hat, x_pred))
+       P_est = jnp.dot(I4 - jnp.dot(K, C_hat), P_pred)
+       kf_states.append(x_est)
+   kf_states = jnp.stack(kf_states, axis=0)
+
+   mse_raw = float(jnp.mean((raw_pos - X_test[:, :2]) ** 2))
+   mse_kf = float(jnp.mean((kf_states[:, :2] - X_test[:, :2]) ** 2))
+   print(f"Cursor MSE -> Raw Decoder: {mse_raw:.4f}, Kalman Filter: {mse_kf:.4f}")
+
+   plt.figure(figsize=(6.8, 4.6))
+   plt.plot(X_test[:, 0], X_test[:, 1], color="#333", lw=2.5, label="True Path")
+   plt.plot(raw_pos[:, 0], raw_pos[:, 1], color="#e74c3c", lw=1.3, alpha=0.75, label=f"Raw (MSE={mse_raw:.3f})")
+   plt.plot(kf_states[:, 0], kf_states[:, 1], color="#27ae60", lw=2.2, label=f"Kalman (MSE={mse_kf:.3f})")
+   plt.title("Neural Cursor Decoding From 40 Noisy Motor Neurons"); plt.xlabel("Cursor X"); plt.ylabel("Cursor Y")
+   plt.legend(); plt.tight_layout(); plt.show()
+   #+end_src
+
+   *Jacobi (Rust)*
+
+   #+begin_src rust
+   use std::f64::consts::PI;
+   use jacobi::io::plot::Figure;
+   use jacobi::prelude::*;
+
+   fn main() -> Result<()> {
+       manual_seed(21);
+       let (t_len, dt, n_neurons, split) = (220usize, 0.05_f64, 40usize, 100usize);
+       let t = Tensor::arange(0.0, t_len as f64, 1.0) * dt;
+       let x_true = Tensor::stack(
+           &[
+               &(&t * 0.9).sin(),
+               &((&t * 1.8).sin() * 0.65),
+               &((&t * 0.9).cos() * 0.9),
+               &((&t * 1.8).cos() * 1.17),
+           ],
+           1,
+       );
+
+       let pref = Tensor::rand(&[n_neurons]) * (2.0 * PI);
+       let c_true = Tensor::concat(
+           &[
+               &Tensor::zeros(&[n_neurons, 2]),
+               &(Tensor::stack(&[&pref.cos(), &pref.sin()], 1) * 1.4),
+           ],
+           1,
+       );
+       let baseline = Tensor::randn(&[n_neurons]) * 0.5 + 2.0;
+       let y_neural = baseline.unsqueeze(0) + x_true.matmul(&c_true.transpose()) + Tensor::randn(&[t_len, n_neurons]) * 0.95;
+
+       let y_mean = y_neural.slice_axis(0, 0, split).mean_axis(0).unsqueeze(0);
+       let y_cal = y_neural.slice_axis(0, 0, split) - &y_mean;
+       let x_cal = x_true.slice_axis(0, 0, split);
+       let c_hat = y_cal.transpose().matmul(&x_cal.transpose().pinv());
+       let resid = &y_cal - x_cal.matmul(&c_hat.transpose());
+       let r_hat = resid.transpose().matmul(&resid) / (split as f64) + Tensor::eye(n_neurons) * 0.05;
+
+       let a = Tensor::from_f32(
+           &[1.0, 0.0, dt as f32, 0.0, 0.0, 1.0, 0.0, dt as f32, 0.0, 0.0, 0.95, 0.0, 0.0, 0.0, 0.0, 0.95],
+           &[4, 4],
+       );
+       let q = Tensor::from_f32(&[1e-4, 1e-4, 0.03, 0.03], &[4]).diag();
+       let i4 = Tensor::eye(4);
+
+       let y_test = y_neural.slice_axis(0, split, t_len) - &y_mean;
+       let x_test = x_true.slice_axis(0, split, t_len);
+       let n_te = t_len - split;
+
+       let v_raw = y_test.matmul(&c_hat.slice_axis(1, 2, 4).pinv().transpose());
+       let p0 = x_test.slice_axis(0, 0, 1).slice_axis(1, 0, 2);
+       let raw_pos = Tensor::concat(
+           &[&p0, &(&p0 + (v_raw.slice_axis(0, 1, n_te) * dt).cumsum_axis(0))],
+           0,
+       );
+
+       // Recursive Kalman filter via compiled scan
+       let y_rest = y_test.slice_axis(0, 1, n_te);
+       let init = (x_test.index(0), Tensor::eye(4) * 0.05);
+       let (_last, kf_rest) = scan(&y_rest, init, |(x_est, p_est), y_k| {
+           let x_pred = a.matmul(&x_est);
+           let p_pred = a.matmul(&p_est).matmul(&a.transpose()) + &q;
+           let s_inn = c_hat.matmul(&p_pred).matmul(&c_hat.transpose()) + &r_hat;
+           let k_gain = p_pred.matmul(&c_hat.transpose()).matmul(&s_inn.inv());
+           let innov = y_k - c_hat.matmul(&x_pred);
+           let x_new = &x_pred + k_gain.matmul(&innov);
+           let p_new = (&i4 - k_gain.matmul(&c_hat)).matmul(&p_pred);
+           ((x_new.clone(), p_new), x_new)
+       });
+       let kf_states = Tensor::concat(&[&x_test.slice_axis(0, 0, 1), &kf_rest], 0);
+
+       let true_xy = x_test.slice_axis(1, 0, 2);
+       let kf_xy = kf_states.slice_axis(1, 0, 2);
+       let mse_raw = nn::mse_loss(&raw_pos, &true_xy).item()?;
+       let mse_kf = nn::mse_loss(&kf_xy, &true_xy).item()?;
+       println!("Cursor MSE -> Raw Decoder: {mse_raw:.4}, Kalman Filter: {mse_kf:.4}");
+
+       Figure::new()
+           .title("Neural Cursor Decoding: True vs Kalman")
+           .xlabel("Cursor X")
+           .ylabel("Cursor Y")
+           .plot(&true_xy.slice_axis(1, 0, 1).squeeze(1), &true_xy.slice_axis(1, 1, 2).squeeze(1), Some("True Path"))?
+           .plot(&kf_xy.slice_axis(1, 0, 1).squeeze(1), &kf_xy.slice_axis(1, 1, 2).squeeze(1), Some("Kalman"))?
+           .save_svg("kalman_cursor.svg")?;
+
+       Ok(())
+   }
+   #+end_src
+
+3. Solve *electrode drift via orthogonal Procrustes manifold alignment*. Generate Day 0 and Day 30 motor cortex recordings driven by the same underlying 3D neural manifold, while electrode micromotion drastically rotates and alters Day 30's sensor weights. Watch a fixed Day 0 decoder fail on Day 30, then restore accurate decoding in one SVD step without retraining the decoder.
+
+   *PyTorch*
+
+   #+begin_src python
+   import math
+   import torch
+   import matplotlib.pyplot as plt
+
+   torch.manual_seed(77)
+   T, n_neurons, d_latent = 240, 64, 3
+   t = torch.linspace(0.0, 4.0 * math.pi, T)
+   Z_true = torch.stack([torch.cos(t), torch.sin(t), 0.5 * torch.sin(2.0 * t)], dim=1)
+   target_vel = torch.stack([-torch.sin(t), torch.cos(t)], dim=1)
+
+   # Different sensor matrices on Day 0 vs Day 30 simulate severe electrode drift
+   X_day0 = Z_true @ torch.randn(d_latent, n_neurons) + 0.35 * torch.randn(T, n_neurons)
+   X_day30 = Z_true @ torch.randn(d_latent, n_neurons) + 0.35 * torch.randn(T, n_neurons)
+
+   # Extract top-3 PCA manifolds separately for each day
+   X0_c = X_day0 - X_day0.mean(dim=0, keepdim=True)
+   X30_c = X_day30 - X_day30.mean(dim=0, keepdim=True)
+   _, _, Vt0 = torch.linalg.svd(X0_c, full_matrices=False)
+   _, _, Vt30 = torch.linalg.svd(X30_c, full_matrices=False)
+   Z0_pca, Z30_pca = X0_c @ Vt0[:d_latent].T, X30_c @ Vt30[:d_latent].T
+
+   # Fixed velocity decoder fitted on Day 0 only
+   D_day0 = torch.linalg.pinv(Z0_pca) @ target_vel
+   pred_day0 = Z0_pca @ D_day0
+   pred_unaligned = Z30_pca @ D_day0
+
+   # Orthogonal Procrustes alignment: min ||Z30_pca @ R - Z0_pca||_F
+   U, _, Vt = torch.linalg.svd(Z30_pca.T @ Z0_pca, full_matrices=False)
+   Z30_aligned = Z30_pca @ (U @ Vt)
+   pred_aligned = Z30_aligned @ D_day0
+
+   def r2_score(y_true, y_pred):
+       return (1.0 - ((y_true - y_pred) ** 2).sum() / ((y_true - y_true.mean(dim=0)) ** 2).sum()).item()
+
+   r2_d0 = r2_score(target_vel, pred_day0)
+   r2_un = r2_score(target_vel, pred_unaligned)
+   r2_al = r2_score(target_vel, pred_aligned)
+   print(f"R^2 -> Day 0: {r2_d0:.3f}, Day 30 Unaligned: {r2_un:.3f}, Day 30 Aligned: {r2_al:.3f}")
+
+   fig, axes = plt.subplots(1, 2, figsize=(11, 3.8))
+   axes[0].plot(t, target_vel[:, 0], color="#333", lw=2.2, label="True Vel X")
+   axes[0].plot(t, pred_unaligned[:, 0], color="#e74c3c", lw=1.6, ls="--", label="Day 30 Unaligned")
+   axes[0].plot(t, pred_aligned[:, 0], color="#27ae60", lw=1.8, label="Day 30 Aligned")
+   axes[0].set_title("Velocity X Across 30 Days of Drift"); axes[0].set_xlabel("Time (rad)"); axes[0].set_ylabel("Vel X"); axes[0].legend()
+   axes[1].bar(["Day 0", "Day 30\nUnaligned", "Day 30\nAligned"], [r2_d0, max(r2_un, -0.5), r2_al],
+               color=["#3498db", "#e74c3c", "#27ae60"], width=0.55)
+   axes[1].axhline(0.0, color="#333", lw=0.8); axes[1].set_ylim(-0.6, 1.1)
+   axes[1].set_title("Decoding R^2 Before vs After Procrustes"); axes[1].set_ylabel("R^2")
+   plt.tight_layout(); plt.show()
+   #+end_src
+
+   *JAX*
+
+   #+begin_src python
+   import jax
+   import jax.numpy as jnp
+   import matplotlib.pyplot as plt
+
+   key = jax.random.PRNGKey(77)
+   T, n_neurons, d_latent = 240, 64, 3
+   t = jnp.linspace(0.0, 4.0 * jnp.pi, T)
+   Z_true = jnp.stack([jnp.cos(t), jnp.sin(t), 0.5 * jnp.sin(2.0 * t)], axis=1)
+   target_vel = jnp.stack([-jnp.sin(t), jnp.cos(t)], axis=1)
+
+   # Different sensor matrices on Day 0 vs Day 30 simulate severe electrode drift
+   key, k0, k30, kn0, kn30 = jax.random.split(key, 5)
+   X_day0 = jnp.dot(Z_true, jax.random.normal(k0, (d_latent, n_neurons))) + 0.35 * jax.random.normal(kn0, (T, n_neurons))
+   X_day30 = jnp.dot(Z_true, jax.random.normal(k30, (d_latent, n_neurons))) + 0.35 * jax.random.normal(kn30, (T, n_neurons))
+
+   # Extract top-3 PCA manifolds separately for each day
+   X0_c = X_day0 - jnp.mean(X_day0, axis=0, keepdims=True)
+   X30_c = X_day30 - jnp.mean(X_day30, axis=0, keepdims=True)
+   _, _, Vt0 = jnp.linalg.svd(X0_c, full_matrices=False)
+   _, _, Vt30 = jnp.linalg.svd(X30_c, full_matrices=False)
+   Z0_pca, Z30_pca = jnp.dot(X0_c, Vt0[:d_latent].T), jnp.dot(X30_c, Vt30[:d_latent].T)
+
+   # Fixed velocity decoder fitted on Day 0 only
+   D_day0 = jnp.dot(jnp.linalg.pinv(Z0_pca), target_vel)
+   pred_day0 = jnp.dot(Z0_pca, D_day0)
+   pred_unaligned = jnp.dot(Z30_pca, D_day0)
+
+   # Orthogonal Procrustes alignment: min ||Z30_pca @ R - Z0_pca||_F
+   U, _, Vt = jnp.linalg.svd(jnp.dot(Z30_pca.T, Z0_pca), full_matrices=False)
+   Z30_aligned = jnp.dot(Z30_pca, jnp.dot(U, Vt))
+   pred_aligned = jnp.dot(Z30_aligned, D_day0)
+
+   def r2_score(y_true, y_pred):
+       return float(1.0 - jnp.sum((y_true - y_pred) ** 2) / jnp.sum((y_true - jnp.mean(y_true, axis=0)) ** 2))
+
+   r2_d0, r2_un, r2_al = r2_score(target_vel, pred_day0), r2_score(target_vel, pred_unaligned), r2_score(target_vel, pred_aligned)
+   print(f"R^2 -> Day 0: {r2_d0:.3f}, Day 30 Unaligned: {r2_un:.3f}, Day 30 Aligned: {r2_al:.3f}")
+
+   fig, axes = plt.subplots(1, 2, figsize=(11, 3.8))
+   axes[0].plot(t, target_vel[:, 0], color="#333", lw=2.2, label="True Vel X")
+   axes[0].plot(t, pred_unaligned[:, 0], color="#e74c3c", lw=1.6, ls="--", label="Day 30 Unaligned")
+   axes[0].plot(t, pred_aligned[:, 0], color="#27ae60", lw=1.8, label="Day 30 Aligned")
+   axes[0].set_title("Velocity X Across 30 Days of Drift"); axes[0].set_xlabel("Time (rad)"); axes[0].set_ylabel("Vel X"); axes[0].legend()
+   axes[1].bar(["Day 0", "Day 30\nUnaligned", "Day 30\nAligned"], [r2_d0, max(r2_un, -0.5), r2_al],
+               color=["#3498db", "#e74c3c", "#27ae60"], width=0.55)
+   axes[1].axhline(0.0, color="#333", lw=0.8); axes[1].set_ylim(-0.6, 1.1)
+   axes[1].set_title("Decoding R^2 Before vs After Procrustes"); axes[1].set_ylabel("R^2")
+   plt.tight_layout(); plt.show()
+   #+end_src
+
+   *Jacobi (Rust)*
+
+   #+begin_src rust
+   use std::f64::consts::PI;
+   use jacobi::io::plot::Figure;
+   use jacobi::prelude::*;
+
+   fn r2_score(y_true: &Tensor, y_pred: &Tensor) -> Result<f32> {
+       let ss_res = (y_true - y_pred).powf(2.0).sum();
+       let ss_tot = (y_true - y_true.mean_axis(0).unsqueeze(0)).powf(2.0).sum();
+       (1.0 - ss_res / ss_tot).item()
+   }
+
+   fn main() -> Result<()> {
+       manual_seed(77);
+       let (t_len, n_neurons, d_latent) = (240, 64, 3);
+       let t = Tensor::linspace(0.0, 4.0 * PI, t_len);
+       let z_true = Tensor::stack(&[&t.cos(), &t.sin(), &((&t * 2.0).sin() * 0.5)], 1);
+       let target_vel = Tensor::stack(&[&-t.sin(), &t.cos()], 1);
+
+       let x_day0 = z_true.matmul(&Tensor::randn(&[d_latent, n_neurons])) + Tensor::randn(&[t_len, n_neurons]) * 0.35;
+       let x_day30 = z_true.matmul(&Tensor::randn(&[d_latent, n_neurons])) + Tensor::randn(&[t_len, n_neurons]) * 0.35;
+
+       let x0_c = &x_day0 - x_day0.mean_axis(0).unsqueeze(0);
+       let x30_c = &x_day30 - x_day30.mean_axis(0).unsqueeze(0);
+       let (_, _, vt0) = x0_c.svd();
+       let (_, _, vt30) = x30_c.svd();
+       let z0_pca = x0_c.matmul(&vt0.slice_axis(0, 0, d_latent).transpose());
+       let z30_pca = x30_c.matmul(&vt30.slice_axis(0, 0, d_latent).transpose());
+
+       // Fixed Day 0 velocity decoder via pseudo-inverse
+       let d_day0 = z0_pca.pinv().matmul(&target_vel);
+       let pred_day0 = z0_pca.matmul(&d_day0);
+       let pred_unaligned = z30_pca.matmul(&d_day0);
+
+       // Orthogonal Procrustes alignment in one SVD step
+       let (u, _, vt) = z30_pca.transpose().matmul(&z0_pca).svd();
+       let z30_aligned = z30_pca.matmul(&u.matmul(&vt));
+       let pred_aligned = z30_aligned.matmul(&d_day0);
+
+       let r2_d0 = r2_score(&target_vel, &pred_day0)?;
+       let r2_un = r2_score(&target_vel, &pred_unaligned)?;
+       let r2_al = r2_score(&target_vel, &pred_aligned)?;
+       println!("R^2 -> Day 0: {r2_d0:.3}, Day 30 Unaligned: {r2_un:.3}, Day 30 Aligned: {r2_al:.3}");
+
+       Figure::new()
+           .title("Velocity X Across 30 Days of Electrode Drift")
+           .xlabel("Time (rad)")
+           .ylabel("Vel X")
+           .plot(&t, &target_vel.slice_axis(1, 0, 1).squeeze(1), Some("True Vel X"))?
+           .plot(&t, &pred_unaligned.slice_axis(1, 0, 1).squeeze(1), Some("Day 30 Unaligned"))?
+           .plot(&t, &pred_aligned.slice_axis(1, 0, 1).squeeze(1), Some("Day 30 Aligned"))?
+           .save_svg("procrustes_drift.svg")?;
+
+       Ok(())
+   }
+   #+end_src

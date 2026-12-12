@@ -1,0 +1,1163 @@
+* GPU Architecture and CUDA
+:PROPERTIES:
+:CUSTOM_ID: gpu-architecture-and-cuda
+:END:
+/GPUs transformed AI by providing thousands of cores for massive parallelism. This file covers GPU vs CPU design philosophy, the GPU memory hierarchy, CUDA programming in C++, the SIMT execution model, memory access patterns, synchronisation, streams, profiling, and NVIDIA GPU generations, the knowledge needed to write and understand GPU kernels./
+
+- For 19 hands-on CUDA tutorials with full compilable =.cu= source files and step-by-step walkthroughs, see files [[file:05.%20CUDA%20tutorials%20-%20vectors%20and%20statistics.md][05 (Vectors and Statistics)]], [[file:06.%20CUDA%20tutorials%20-%20matrices%20and%20sparse%20kernels.md][06 (Matrices and Sparse Kernels)]], and [[file:07.%20CUDA%20tutorials%20-%20deep%20learning,%20RL%20and%20libraries.md][07 (Deep Learning, RL and Libraries)]] in this chapter.
+
+- A modern NVIDIA GPU has over 10,000 CUDA cores. A CPU has 4-128 cores. This 100-1000x core advantage is why GPUs dominate ML: training a transformer requires trillions of multiply-add operations, and GPUs process them in parallel at a scale CPUs cannot match.
+
+- Even if you never write CUDA kernels yourself, understanding GPU architecture explains: why batch size matters (need enough work to saturate the GPU), why memory is usually the bottleneck (not compute), and why certain operations (scatter, conditional branching) are slow on GPUs.
+
+** GPU vs CPU: Fundamentally Different Designs
+:PROPERTIES:
+:CUSTOM_ID: gpu-vs-cpu-fundamentally-different-designs
+:END:
+- A CPU is designed for *latency*: minimise the time to complete one task. It devotes most of its transistor budget to caches, branch predictors, and out-of-order execution --- all tricks to make one thread fast.
+
+- A GPU is designed for *throughput*: maximise the number of tasks completed per second. It devotes most transistors to execution units (ALUs). Individual threads are slow, but there are thousands of them.
+
+|                      | CPU                               | GPU                                 |
+|----------------------+-----------------------------------+-------------------------------------|
+| Cores                | 4-128 (complex, fast)             | 1,000-20,000 (simple, slow)         |
+| Clock speed          | 3-5 GHz                           | 1-2.5 GHz                           |
+| Cache                | Large (32 MB+ L3)                 | Small (per-SM shared memory)        |
+| Branch prediction    | Sophisticated                     | None (all threads follow same path) |
+| Best for             | Low-latency, complex control flow | High-throughput, data-parallel work |
+| Typical FLOPS (FP32) | 1-5 TFLOPS                        | 30-80 TFLOPS                        |
+| Memory bandwidth     | 50-100 GB/s                       | 1-3 TB/s                            |
+
+- The GPU's memory bandwidth advantage (10-30x) is often more important than its compute advantage. Many ML operations are memory-bound (element-wise ops, normalization, attention), and the GPU's bandwidth lets it feed data to its cores fast enough.
+
+** GPU Memory Hierarchy
+:PROPERTIES:
+:CUSTOM_ID: gpu-memory-hierarchy
+:END:
+- Understanding GPU memory is critical because *memory access is the primary bottleneck*, not computation.
+
+| Memory              | Size              | Latency     | Bandwidth  | Scope            |
+|---------------------+-------------------+-------------+------------+------------------|
+| Registers           | ~256 KB per SM    | 0 cycles    | Highest    | Per thread       |
+| Shared memory       | 48-228 KB per SM  | ~5 cycles   | ~20 TB/s   | Per thread block |
+| L1 cache            | 128-256 KB per SM | ~30 cycles  |            | Per SM           |
+| L2 cache            | 4-96 MB           | ~200 cycles | ~6 TB/s    | Global           |
+| Global memory (HBM) | 24-192 GB         | ~400 cycles | 1-3.3 TB/s | Global           |
+
+- *Registers* are the fastest but most limited. Each thread has a private set of registers (typically 255 max). Using too many registers per thread reduces *occupancy* (fewer threads can run simultaneously).
+
+- *Shared memory* is programmer-managed cache shared by all threads in a block. It is the key to writing fast CUDA kernels: load a tile of data from slow global memory to fast shared memory, then compute on it. This is the *tiling* pattern that dominates GPU programming.
+
+- *Global memory (HBM)*: the main GPU memory (VRAM). Large but slow (400 cycle latency). All data starts and ends here. The goal of kernel optimisation is to minimise global memory accesses.
+
+** CUDA Programming Model
+:PROPERTIES:
+:CUSTOM_ID: cuda-programming-model
+:END:
+- CUDA (Compute Unified Device Architecture) is NVIDIA's programming model for GPUs. You write *kernels*: functions that run on the GPU, executed by thousands of threads simultaneously.
+
+- Alongside CUDA C++, NVIDIA's official *[[https://github.com/NVIDIA/cuda-rust][CUDA Rust (=NVIDIA/cuda-rust=)]]* platform (launched in September 2026) brings native GPU programming to Rust through two complementary tracks, namely *=cuda-oxide=* for single-source SIMT kernels compiled to PTX via =cargo oxide=, and *=cutile-rs=* for higher-level tile-based kernels lowered through Tile IR.
+
+*** The Hierarchy: Grids, Blocks, Threads
+:PROPERTIES:
+:CUSTOM_ID: the-hierarchy-grids-blocks-threads
+:END:
+#+begin_example
+Grid (the entire launch)
+├── Block (0,0)
+│   ├── Thread (0,0)
+│   ├── Thread (1,0)
+│   ├── Thread (2,0)
+│   └── ... (up to 1024 threads per block)
+├── Block (1,0)
+│   ├── Thread (0,0)
+│   └── ...
+└── ... (millions of blocks possible)
+#+end_example
+
+- *Thread*: the smallest unit. Each thread has a unique ID (=threadIdx.x=) within its block.
+
+- *Block*: a group of threads that can share memory and synchronise. Block ID: =blockIdx.x=. Block size: =blockDim.x= (up to 1024 threads).
+
+- *Grid*: all blocks launched by a single kernel. Can be 1D, 2D, or 3D.
+
+- Each thread computes its global index: =int idx = blockIdx.x * blockDim.x + threadIdx.x;=
+
+*** Your First CUDA Kernel
+:PROPERTIES:
+:CUSTOM_ID: your-first-cuda-kernel
+:END:
+*CUDA C++*
+
+#+begin_src cpp
+// vector_add.cu — CUDA source file (.cu extension)
+
+#include <stdio.h>
+
+// __global__ marks this as a GPU kernel (called from CPU, runs on GPU)
+__global__ void vector_add(const float* a, const float* b, float* c, int n) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) {           // bounds check (grid may be larger than data)
+        c[idx] = a[idx] + b[idx];
+    }
+}
+
+int main() {
+    int n = 1 << 20;  // ~1 million elements
+    size_t bytes = n * sizeof(float);
+
+    // Allocate host (CPU) memory
+    float *h_a = new float[n];
+    float *h_b = new float[n];
+    float *h_c = new float[n];
+
+    // Initialise
+    for (int i = 0; i < n; i++) {
+        h_a[i] = 1.0f;
+        h_b[i] = 2.0f;
+    }
+
+    // Allocate device (GPU) memory
+    float *d_a, *d_b, *d_c;
+    cudaMalloc(&d_a, bytes);
+    cudaMalloc(&d_b, bytes);
+    cudaMalloc(&d_c, bytes);
+
+    // Copy data from CPU to GPU
+    cudaMemcpy(d_a, h_a, bytes, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_b, h_b, bytes, cudaMemcpyHostToDevice);
+
+    // Launch kernel: 256 threads per block, enough blocks to cover n elements
+    int block_size = 256;
+    int grid_size = (n + block_size - 1) / block_size;  // ceiling division
+    vector_add<<<grid_size, block_size>>>(d_a, d_b, d_c, n);
+
+    // Copy result from GPU to CPU
+    cudaMemcpy(h_c, d_c, bytes, cudaMemcpyDeviceToHost);
+
+    // Verify
+    printf("c[0] = %f (expected 3.0)\n", h_c[0]);
+
+    // Free memory
+    cudaFree(d_a); cudaFree(d_b); cudaFree(d_c);
+    delete[] h_a; delete[] h_b; delete[] h_c;
+
+    return 0;
+}
+#+end_src
+
+*CUDA Rust (cuda-oxide)*
+
+#+begin_src rust
+// src/main.rs — build and run with: cargo oxide run --release
+use cuda_core::{CudaContext, DeviceBuffer, LaunchConfig};
+use cuda_device::{DisjointSlice, cuda_module, kernel, thread};
+
+#[cuda_module]
+mod kernels {
+    use super::*;
+
+    #[kernel]
+    pub fn vector_add(a: &[f32], b: &[f32], mut c: DisjointSlice<f32>) {
+        let idx = thread::index_1d();
+        let i = idx.get();
+        if let Some(out) = c.get_mut(idx) {
+            *out = a[i] + b[i];
+        }
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let n = 1usize << 20;  // ~1 million elements
+    let h_a = vec![1.0f32; n];
+    let h_b = vec![2.0f32; n];
+
+    let ctx = CudaContext::new(0)?;
+    let stream = ctx.default_stream();
+
+    // Allocate device memory and copy inputs from host to GPU
+    let d_a = DeviceBuffer::from_host(&stream, &h_a)?;
+    let d_b = DeviceBuffer::from_host(&stream, &h_b)?;
+    let mut d_c = DeviceBuffer::<f32>::zeroed(&stream, n)?;
+
+    // Load PTX module and launch kernel across n elements
+    let module = kernels::load(&ctx)?;
+    unsafe {
+        module.vector_add(&stream, LaunchConfig::for_num_elems(n as u32), &d_a, &d_b, &mut d_c)?;
+    }
+
+    // Copy result back to host (device buffers are freed automatically on Drop)
+    let h_c = d_c.to_host_vec(&stream)?;
+    println!("c[0] = {} (expected 3.0)", h_c[0]);
+    Ok(())
+}
+#+end_src
+
+#+begin_src sh
+# Compile with NVIDIA's compiler
+nvcc -O3 -o vector_add vector_add.cu
+./vector_add
+#+end_src
+
+- *Key C++ concepts in CUDA*:
+  - =__global__=: a CUDA keyword marking a kernel function. Called from CPU (=host=), runs on GPU (=device=).
+  - =<<<grid_size, block_size>>>=: kernel launch syntax. Specifies how many blocks and threads to use.
+  - =cudaMalloc= / =cudaFree=: allocate/free GPU memory (like =new=/=delete= but for the GPU).
+  - =cudaMemcpy=: copy data between CPU and GPU. This is often the biggest bottleneck (PCIe bandwidth is ~32 GB/s, while GPU memory bandwidth is ~3 TB/s).
+
+*** Warps and SIMT
+:PROPERTIES:
+:CUSTOM_ID: warps-and-simt
+:END:
+- The GPU executes threads in groups of 32 called *warps*. All 32 threads in a warp execute the *same instruction* at the same time (Single Instruction, Multiple Threads --- SIMT). This is the GPU's equivalent of SIMD, but at the thread level.
+
+- *Warp divergence* occurs when threads in the same warp take different branches of an =if= statement. The GPU cannot execute two different instructions simultaneously in one warp, so it executes both branches sequentially, masking out the threads that should not participate. This halves performance (or worse).
+
+*CUDA C++*
+
+#+begin_src cpp
+// BAD: warp divergence (threads in same warp take different paths)
+if (threadIdx.x % 2 == 0) {
+    c[idx] = a[idx] + b[idx];    // even threads do this
+} else {
+    c[idx] = a[idx] - b[idx];    // odd threads do this (same warp, serialised)
+}
+
+// BETTER: branchless (no divergence)
+float sign = (threadIdx.x % 2 == 0) ? 1.0f : -1.0f;
+c[idx] = a[idx] + sign * b[idx];  // all threads execute the same instruction
+#+end_src
+
+*CUDA Rust (cuda-oxide)*
+
+#+begin_src rust
+// BAD: warp divergence (threads in the same warp take different paths)
+let tid = thread::threadIdx_x();
+if tid % 2 == 0 {
+    *out = a[i] + b[i];           // even threads do this
+} else {
+    *out = a[i] - b[i];           // odd threads do this (same warp, serialised)
+}
+
+// BETTER: branchless (no divergence)
+let sign = if tid % 2 == 0 { 1.0f32 } else { -1.0f32 };
+*out = a[i] + sign * b[i];        // predicated select, all threads stay in lockstep
+#+end_src
+
+*** Memory Coalescing
+:PROPERTIES:
+:CUSTOM_ID: memory-coalescing
+:END:
+- *Coalesced access*: when consecutive threads access consecutive memory addresses, the GPU combines them into a single memory transaction. This is critical for performance.
+
+*CUDA C++*
+
+#+begin_src cpp
+// GOOD: coalesced — thread 0 reads a[0], thread 1 reads a[1], ...
+c[idx] = a[idx] + b[idx];
+
+// BAD: strided — thread 0 reads a[0], thread 1 reads a[stride], ...
+c[idx] = a[idx * stride] + b[idx * stride];  // stride > 1 wastes bandwidth
+#+end_src
+
+*CUDA Rust (cuda-oxide)*
+
+#+begin_src rust
+// GOOD: coalesced — thread 0 reads a[0], thread 1 reads a[1], ...
+let idx = thread::index_1d();
+let i = idx.get();
+if let Some(out) = c.get_mut(idx) {
+    *out = a[i] + b[i];
+}
+
+// BAD: strided — thread 0 reads a[0], thread 1 reads a[stride], ...
+if let Some(out) = c.get_mut(idx) {
+    *out = a[i * stride] + b[i * stride];  // stride > 1 wastes bandwidth
+}
+#+end_src
+
+- For a warp of 32 threads, coalesced access loads 128 bytes (32 × 4 bytes for float32) in one transaction. Strided access requires multiple transactions, each loading 128 bytes but using only a fraction. A stride of 32 is the worst case: each transaction loads 128 bytes but only one thread uses 4 bytes (3% utilisation).
+
+*** Shared Memory and Tiling
+:PROPERTIES:
+:CUSTOM_ID: shared-memory-and-tiling
+:END:
+- The *tiling pattern* is the most important GPU optimisation technique. The idea: load a block of data from slow global memory into fast shared memory, compute on it, then write results back.
+
+*CUDA C++*
+
+#+begin_src cpp
+// Matrix multiply with shared memory tiling (simplified)
+__global__ void matmul_tiled(const float* A, const float* B, float* C,
+                              int M, int N, int K) {
+    // Shared memory for one tile of A and one tile of B
+    __shared__ float tile_A[TILE_SIZE][TILE_SIZE];
+    __shared__ float tile_B[TILE_SIZE][TILE_SIZE];
+
+    int row = blockIdx.y * TILE_SIZE + threadIdx.y;
+    int col = blockIdx.x * TILE_SIZE + threadIdx.x;
+    float sum = 0.0f;
+
+    // Loop over tiles
+    for (int t = 0; t < (K + TILE_SIZE - 1) / TILE_SIZE; t++) {
+        // Load one tile of A and B into shared memory
+        if (row < M && t * TILE_SIZE + threadIdx.x < K)
+            tile_A[threadIdx.y][threadIdx.x] = A[row * K + t * TILE_SIZE + threadIdx.x];
+        else
+            tile_A[threadIdx.y][threadIdx.x] = 0.0f;
+
+        if (col < N && t * TILE_SIZE + threadIdx.y < K)
+            tile_B[threadIdx.y][threadIdx.x] = B[(t * TILE_SIZE + threadIdx.y) * N + col];
+        else
+            tile_B[threadIdx.y][threadIdx.x] = 0.0f;
+
+        __syncthreads();  // wait for all threads to finish loading
+
+        // Compute partial dot product from this tile
+        for (int k = 0; k < TILE_SIZE; k++) {
+            sum += tile_A[threadIdx.y][k] * tile_B[k][threadIdx.x];
+        }
+
+        __syncthreads();  // wait before loading the next tile
+    }
+
+    if (row < M && col < N)
+        C[row * N + col] = sum;
+}
+#+end_src
+
+*CUDA Rust (cuda-oxide)*
+
+#+begin_src rust
+use cuda_device::{SharedArray, cuda_module, kernel, thread};
+
+const TILE_SIZE: usize = 16;
+
+#[cuda_module]
+mod kernels {
+    use super::*;
+
+    #[kernel]
+    pub fn matmul_tiled(
+        a: &[f32],
+        b: &[f32],
+        c: &mut [f32],
+        m: usize,
+        n: usize,
+        k_dim: usize,
+    ) {
+        static mut TILE_A: SharedArray<f32, { TILE_SIZE * TILE_SIZE }> = SharedArray::UNINIT;
+        static mut TILE_B: SharedArray<f32, { TILE_SIZE * TILE_SIZE }> = SharedArray::UNINIT;
+
+        let ty = thread::threadIdx_y() as usize;
+        let tx = thread::threadIdx_x() as usize;
+        let row = thread::blockIdx_y() as usize * TILE_SIZE + ty;
+        let col = thread::blockIdx_x() as usize * TILE_SIZE + tx;
+        let mut sum = 0.0f32;
+
+        for t in 0..k_dim.div_ceil(TILE_SIZE) {
+            let a_col = t * TILE_SIZE + tx;
+            let b_row = t * TILE_SIZE + ty;
+            unsafe {
+                TILE_A[ty * TILE_SIZE + tx] =
+                    if row < m && a_col < k_dim { a[row * k_dim + a_col] } else { 0.0 };
+                TILE_B[ty * TILE_SIZE + tx] =
+                    if b_row < k_dim && col < n { b[b_row * n + col] } else { 0.0 };
+            }
+
+            thread::sync_threads();  // wait for all threads to finish loading
+
+            for k in 0..TILE_SIZE {
+                sum += unsafe { TILE_A[ty * TILE_SIZE + k] * TILE_B[k * TILE_SIZE + tx] };
+            }
+
+            thread::sync_threads();  // wait before loading the next tile
+        }
+
+        if row < m && col < n {
+            c[row * n + col] = sum;
+        }
+    }
+}
+#+end_src
+
+- *=__shared__=*: declares memory shared by all threads in the block (fast, on-chip).
+- *=__syncthreads()=*: a barrier that waits until all threads in the block have reached this point. Required between writing to shared memory and reading from it (otherwise some threads read stale data).
+- *Why tiling works*: without it, each thread loads from global memory for every multiply. With tiling, a TILE_SIZE × TILE_SIZE block of data is loaded once into shared memory and reused by all threads in the block. The reuse factor is TILE_SIZE, reducing global memory traffic by that factor.
+
+** Streams and Concurrency
+:PROPERTIES:
+:CUSTOM_ID: streams-and-concurrency
+:END:
+- By default, CUDA operations are sequential: the CPU launches a kernel, waits for it to finish, then launches the next one. *Streams* enable overlapping:
+
+*CUDA C++*
+
+#+begin_src cpp
+cudaStream_t stream1, stream2;
+cudaStreamCreate(&stream1);
+cudaStreamCreate(&stream2);
+
+// These operations can overlap: different streams execute concurrently
+cudaMemcpyAsync(d_a, h_a, bytes, cudaMemcpyHostToDevice, stream1);
+cudaMemcpyAsync(d_b, h_b, bytes, cudaMemcpyHostToDevice, stream2);
+
+kernel1<<<grid, block, 0, stream1>>>(d_a, d_c);
+kernel2<<<grid, block, 0, stream2>>>(d_b, d_d);
+#+end_src
+
+*CUDA Rust (cuda-oxide)*
+
+#+begin_src rust
+let stream1 = ctx.new_stream()?;
+let stream2 = ctx.new_stream()?;
+
+// Operations enqueued on independent streams can overlap concurrently
+let d_a = DeviceBuffer::from_host(&stream1, &h_a)?;
+let d_b = DeviceBuffer::from_host(&stream2, &h_b)?;
+
+unsafe {
+    module.kernel1(&stream1, cfg, &d_a, &mut d_c)?;
+    module.kernel2(&stream2, cfg, &d_b, &mut d_d)?;
+}
+
+stream1.synchronize()?;
+stream2.synchronize()?;
+#+end_src
+
+- Streams overlap data transfer with computation: while one stream's kernel runs, another stream copies data. This hides the PCIe transfer latency and keeps the GPU busy.
+
+** Profiling CUDA Code
+:PROPERTIES:
+:CUSTOM_ID: profiling-cuda-code
+:END:
+#+begin_src sh
+# NVIDIA Nsight Compute: kernel-level profiling
+ncu --set full ./my_program
+
+# NVIDIA Nsight Systems: system-level timeline
+nsys profile ./my_program
+
+# Quick metrics
+ncu --metrics sm__throughput,dram__throughput ./my_program
+#+end_src
+
+- *What to look for*:
+  - *Occupancy*: fraction of the SM's capacity that is used. Low occupancy (< 50%) means too few threads to hide memory latency. Causes: too many registers per thread, too much shared memory per block.
+  - *Memory throughput*: compare to peak bandwidth. If you achieve < 50% of peak, memory access patterns are inefficient (non-coalesced, bank conflicts).
+  - *Compute throughput*: compare to peak FLOPS. If both memory and compute throughput are low, the kernel is latency-bound (not enough parallelism).
+
+** Advanced Optimisation Techniques
+:PROPERTIES:
+:CUSTOM_ID: advanced-optimisation-techniques
+:END:
+- Beyond the basics of coalescing and shared memory tiling, high-performance GPU (and CPU) code uses several advanced techniques:
+
+*** Data Layout: AoS vs SoA
+:PROPERTIES:
+:CUSTOM_ID: data-layout-aos-vs-soa
+:END:
+- *Array of Structures (AoS)*: each element stores all its fields together. =[{x,y,z}, {x,y,z}, {x,y,z}]=.
+- *Structure of Arrays (SoA)*: each field is stored in its own contiguous array. ={[x,x,x], [y,y,y], [z,z,z]}=.
+
+*CUDA C++*
+
+#+begin_src cpp
+// AoS: BAD for SIMD/GPU (accessing all x values touches non-contiguous memory)
+struct Particle { float x, y, z, mass; };
+Particle particles[N];
+// particles[0].x, particles[1].x are 16 bytes apart
+
+// SoA: GOOD for SIMD/GPU (all x values are contiguous)
+struct Particles {
+    float x[N], y[N], z[N], mass[N];
+};
+// x[0], x[1] are 4 bytes apart — perfect for coalesced access and SIMD
+#+end_src
+
+*CUDA Rust (cuda-oxide)*
+
+#+begin_src rust
+// AoS: BAD for GPU coalescing (adjacent threads stride by 16 bytes)
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct Particle {
+    x: f32,
+    y: f32,
+    z: f32,
+    mass: f32,
+}
+
+// SoA: GOOD for GPU coalescing (pass separate contiguous slices per field)
+#[kernel]
+pub fn step_x(x: &mut [f32], vx: &[f32], dt: f32) {
+    let i = thread::index_1d().get();
+    if i < x.len() {
+        x[i] += vx[i] * dt;  // x[0], x[1] are 4 bytes apart — fully coalesced
+    }
+}
+#+end_src
+
+- SoA is almost always faster for data-parallel workloads (SIMD, GPU). AoS is better when you always access all fields of one element together (rare in numerical code). PyTorch tensors are SoA by nature: each feature is a contiguous dimension.
+
+*** Software Prefetching
+:PROPERTIES:
+:CUSTOM_ID: software-prefetching
+:END:
+- The CPU can be told to start loading data before it is needed, hiding memory latency:
+
+*CUDA C++*
+
+#+begin_src cpp
+#include <xmmintrin.h>  // for _mm_prefetch
+
+for (int i = 0; i < n; i += 4) {
+    _mm_prefetch((char*)(a + i + 64), _MM_HINT_T0);  // prefetch 64 elements ahead
+    // process a[i:i+4] with SIMD
+    __m128 va = _mm_load_ps(a + i);
+    // ...
+}
+#+end_src
+
+*CUDA Rust (cuda-oxide)*
+
+#+begin_src rust
+#[cfg(target_arch = "x86_64")]
+unsafe fn process_with_prefetch(a: &[f32]) {
+    use std::arch::x86_64::{_MM_HINT_T0, _mm_loadu_ps, _mm_prefetch};
+
+    for i in (0..a.len()).step_by(4) {
+        if i + 64 < a.len() {
+            unsafe { _mm_prefetch(a.as_ptr().add(i + 64).cast::<i8>(), _MM_HINT_T0) };
+        }
+        if i + 4 <= a.len() {
+            let _va = unsafe { _mm_loadu_ps(a.as_ptr().add(i)) };
+            // ... process 4-lane SIMD register ...
+        }
+    }
+}
+#+end_src
+
+- The prefetch instruction is a hint: if the data is already in cache, it is a no-op. If not, the CPU starts fetching it in the background while executing other instructions. The prefetch distance (64 elements ahead in this example) should be tuned to match the memory latency and loop iteration time.
+
+*** Kernel Fusion
+:PROPERTIES:
+:CUSTOM_ID: kernel-fusion
+:END:
+- *Kernel fusion* combines multiple operations into a single kernel to avoid writing intermediate results to memory. This is the single most impactful GPU optimisation for ML:
+
+#+begin_example
+// UNFUSED: 3 kernel launches, 3 global memory round-trips
+y = matmul(x, W)     // write y to global memory
+z = y + bias          // read y, write z
+out = relu(z)         // read z, write out
+
+// FUSED: 1 kernel launch, 1 global memory write
+out = fused_matmul_bias_relu(x, W, bias)  // y and z never leave SRAM
+#+end_example
+
+- For memory-bound operations (bias add, ReLU, layer norm), the memory traffic dominates execution time. Fusing eliminates the traffic entirely. PyTorch's =torch.compile= and Triton enable fusion automatically or with minimal effort.
+
+*** Mixed-Precision Kernels
+:PROPERTIES:
+:CUSTOM_ID: mixed-precision-kernels
+:END:
+- Using lower precision (FP16, BF16, INT8) for computation and higher precision (FP32) for accumulation gives the best of both worlds:
+
+*CUDA C++*
+
+#+begin_src cpp
+// Tensor Core: multiply FP16 matrices, accumulate in FP32
+// Each Tensor Core instruction: D (FP32) = A (FP16) × B (FP16) + C (FP32)
+nvcuda::wmma::mma_sync(c_frag, a_frag, b_frag, c_frag);
+#+end_src
+
+*CUDA Rust (cuda-oxide)*
+
+#+begin_src rust
+// Tensor Core MMA in NVIDIA CUDA Rust (Tile IR lowers `mma` directly to Tensor Cores)
+// Multiply FP16/BF16 tiles and accumulate in FP32: D (f32) = A (f16) * B (f16) + C (f32)
+tile_c = cutile::core::mma(tile_a, tile_b, tile_c);
+#+end_src
+
+- FP16 is 2x smaller than FP32, so it doubles memory bandwidth (the usual bottleneck) and fits 2x more data in cache. Tensor Cores process FP16 at 8-16x the rate of FP32 CUDA cores. This is why mixed-precision training (chapter 6) provides 2-3x speedup with minimal accuracy loss.
+
+*** Memory Pool Allocators
+:PROPERTIES:
+:CUSTOM_ID: memory-pool-allocators
+:END:
+- =cudaMalloc= is slow (~1 ms per call) because it synchronises with the GPU. In a training loop that allocates temporary buffers every iteration, this adds up.
+
+- *Memory pools* (PyTorch's caching allocator, CUDA memory pools) pre-allocate a large block of GPU memory and sub-allocate from it without system calls:
+
+*Python*
+
+#+begin_src python
+# PyTorch does this automatically — but understanding why matters
+# Each torch.empty() reuses memory from the pool, no cudaMalloc
+temp = torch.empty(1024, 1024, device='cuda')  # microseconds, not milliseconds
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+// Stream-ordered allocation via cuda-core reuses CUDA's asynchronous memory pool
+use cuda_core::{CudaContext, DeviceBuffer};
+
+let ctx = CudaContext::new(0)?;
+let stream = ctx.default_stream();
+let temp = DeviceBuffer::<f32>::zeroed(&stream, 1024 * 1024)?;  // sub-allocated from pool
+#+end_src
+
+- This is why PyTorch's =torch.cuda.memory_allocated()= and =torch.cuda.max_memory_allocated()= differ: allocated is what is currently in use, max is the peak (the pool may hold more than is currently used).
+
+*** Profile-Guided Optimisation
+:PROPERTIES:
+:CUSTOM_ID: profile-guided-optimisation
+:END:
+- Do not optimise blindly. *Profile first*, identify the bottleneck, optimise that, and re-profile. The roofline model (file 01) tells you whether the bottleneck is memory or compute:
+
+  - *Memory-bound* (low arithmetic intensity): optimise data layout (SoA), fuse kernels, use lower precision, prefetch.
+  - *Compute-bound* (high arithmetic intensity): use Tensor Cores, increase parallelism, use faster instructions (FMA).
+  - *Latency-bound* (insufficient parallelism): increase occupancy, reduce register usage, launch more threads.
+
+- Most ML workloads are *memory-bound*. The surprising implication: a faster GPU (more FLOPS) often does not help. Faster memory (HBM3 vs HBM2e) helps more. This is why the A100→H100 upgrade is not just about FLOPS --- the H100 also has 2x the memory bandwidth.
+
+** NVIDIA GPU Generations
+:PROPERTIES:
+:CUSTOM_ID: nvidia-gpu-generations
+:END:
+| Generation               | Year        | Key Innovation                                | AI Relevance (Dense Tensor Peak)                                                      |
+|--------------------------+-------------+-----------------------------------------------+---------------------------------------------------------------------------------------|
+| Pascal (P100)            | 2016        | HBM2, NVLink                                  | First serious deep learning GPU                                                       |
+| Volta (V100)             | 2017        | *Tensor Cores* (mixed-precision matmul)       | Enabled FP16 training, 125 TFLOPS FP16                                                |
+| Ampere (A100)            | 2020        | TF32, 2-to-4 sparsity, 3rd gen Tensor Cores   | 312 TFLOPS FP16/BF16, 156 TFLOPS TF32                                                 |
+| Hopper (H100 / H200)     | 2022 / 2024 | *Transformer Engine* (FP8), TMA, HBM3 / HBM3e | 989 TFLOPS FP16/BF16, 1,979 TFLOPS FP8, up to 141 GB and 4.8 TB/s on H200             |
+| Blackwell (B200 / GB200) | 2024 / 2025 | 5th gen Tensor Cores, TMEM, NVFP4, NVLink 5   | 2,250 TFLOPS FP16/BF16, 4,500 TFLOPS FP8, 9,000 TFLOPS FP4, 192 GB HBM3e up to 8 TB/s |
+
+- *Tensor Cores* are specialised matrix multiply units. Instead of computing one scalar fused multiply-add at a time, a Tensor Core instruction multiplies entire small matrix tiles (\(D = A \times B + C\)) in hardware. That architectural leap is why mixed-precision training (float16 or bfloat16 inputs with float32 accumulation) delivers order-of-magnitude speedups over standard CUDA cores.
+
+- *The Transformer Engine* (Hopper and Blackwell) dynamically chooses precision and scaling factors across layers, keeping sensitive accumulations in higher precision while pushing bulk matrix multiplications through FP8 or FP4 Tensor Cores. Note that NVIDIA marketing sheets often quote double the dense numbers above when structural 2-to-4 sparsity is enabled.
+
+** Modern NVIDIA Architectures (Hopper and Blackwell)
+:PROPERTIES:
+:CUSTOM_ID: modern-nvidia-architectures-hopper-and-blackwell
+:END:
+- Earlier CUDA programming revolved around a straightforward loop. Every thread calculated memory addresses, manually loaded elements from HBM into shared memory, waited at =__syncthreads()=, and then executed warp-level matrix instructions. Starting with *Hopper (H100 and H200)* and accelerating sharply with *Blackwell (B200 and GB200)*, NVIDIA redesigned the Streaming Multiprocessor around *asynchronous hardware engines* so that data movement, matrix multiplication, and non-matrix maths overlap cleanly instead of taking turns.
+
+*** Tensor Memory Accelerator (TMA)
+:PROPERTIES:
+:CUSTOM_ID: tensor-memory-accelerator-tma
+:END:
+- Moving multi-dimensional tiles from HBM into shared memory used to burn valuable registers and issue slots on pointer arithmetic, bounds checks, and swizzling logic. Hopper introduced the *Tensor Memory Accelerator (TMA)*, a dedicated hardware copy engine built into the memory subsystem.
+
+- Instead of every thread computing coordinates, a single thread issues one asynchronous TMA instruction referencing a hardware *tensor descriptor* (which encodes tensor shape, strides, padding, and conflict-free shared-memory swizzling). The TMA engine transfers the entire tile in the background while threads stay free for computation, signalling an asynchronous barrier (=mbarrier=) the instant the data lands in shared memory.
+
+*** Thread Block Clusters and Distributed Shared Memory
+:PROPERTIES:
+:CUSTOM_ID: thread-block-clusters-and-distributed-shared-memory
+:END:
+- Classic CUDA had three hierarchy levels, namely threads, blocks, and the grid, with no direct way for neighbouring blocks to communicate except by writing all the way out to L2 or HBM. Hopper added a fourth level called a *Thread Block Cluster*, a small group of co-scheduled blocks (typically 2 to 16) guaranteed to run concurrently on SMs within the same GPC (Graphics Processing Cluster).
+
+- Blocks inside a cluster can read and write each other's shared memory directly through *Distributed Shared Memory (DSMEM)* over fast on-chip SM-to-SM links. Paired with TMA *multicast*, a single HBM read can broadcast a shared weight or key tile into the shared memories of multiple blocks in the cluster simultaneously, slashing redundant HBM traffic.
+
+*** Hopper =wgmma=, Blackwell =tcgen05=, and Tensor Memory (TMEM)
+:PROPERTIES:
+:CUSTOM_ID: hopper-wgmma-blackwell-tcgen05-and-tensor-memory-tmem
+:END:
+- *Hopper =wgmma= (Warp-Group Matrix Multiply-Accumulate).* Hopper scaled Tensor Core instructions up from a single 32-thread warp to a *warp group* of four warps (128 threads). A =wgmma= instruction runs asynchronously and reads at least one matrix operand directly out of shared memory, cutting register traffic while letting warps overlap address work or softmax maths behind the matrix pipeline.
+
+- *Blackwell =tcgen05= (UMMA) and Tensor Memory (TMEM).* Keeping giant matrix accumulators inside the general-purpose register file became a severe bottleneck as Tensor Core throughput doubled again on Blackwell (SM100). Blackwell solved this by adding a brand-new, dedicated on-chip memory called *Tensor Memory (TMEM)*, providing 256 KB per SM specifically to hold Tensor Core accumulators (and optionally operand \(A\)).
+
+- Blackwell's 5th-generation Tensor Core instructions (=tcgen05.mma=, exposed in CUTLASS as *Unified Matrix Multiply-Accumulate* or *UMMA*) also simplify control flow dramatically. Only a *single thread* needs to issue a =tcgen05= instruction rather than synchronising an entire 128-thread warp group, and two blocks in a cluster can even cooperate on a single giant matrix multiply spanning both SMs. Because accumulators live in TMEM instead of registers, register pressure drops sharply and epilogue warps simply load finished tiles out of TMEM (=tcgen05.ld=) for scaling and activation functions.
+
+*** FP8 and NVFP4 Tensor Cores
+:PROPERTIES:
+:CUSTOM_ID: fp8-and-nvfp4-tensor-cores
+:END:
+- *FP8 on Hopper and Blackwell* comes in two variants, namely =E4M3= (4 exponent bits, 3 mantissa bits, preferred for forward activations and weights where precision matters) and =E5M2= (5 exponent bits, 2 mantissa bits, preferred for gradients that need wider dynamic range). Halving element width relative to FP16 doubles both effective HBM bandwidth and Tensor Core throughput.
+
+- *NVFP4 on Blackwell* pushes low-precision arithmetic down to 4 bits natively in 5th-generation Tensor Cores, reaching up to 9,000 dense TFLOPS on a single B200. Plain 4-bit floats would normally suffer catastrophic quantisation error, so NVFP4 pairs fine-grained *microscaling* (storing a shared FP8 scale factor for every tiny block of 16 elements, alongside a per-tensor FP32 scale) directly inside hardware. This preserves model accuracy remarkably well for LLM inference while halving memory footprint and doubling throughput relative to FP8.
+
+*** Case Study in Hardware Co-Design (FlashAttention-3)
+:PROPERTIES:
+:CUSTOM_ID: case-study-in-hardware-co-design-flashattention-3
+:END:
+- *FlashAttention-2* achieved only around 35% of the H100's theoretical peak FLOPS because it treated Hopper like an Ampere GPU, executing loads, matrix multiplications, and softmax sequentially. *FlashAttention-3* (Shah et al., 2024) showed how dramatic the payoff is when an algorithm is co-designed around Hopper's asynchronous primitives, reaching roughly 75% utilisation (~740 TFLOPS in BF16/FP16) and over 1.2 PFLOPS in FP8 on an H100.
+
+- *Warp specialisation.* Rather than having every warp execute the same loop, FlashAttention-3 divides each thread block into specialised roles. *Producer warps* do nothing except drive the TMA engine, continuously streaming tiles of \(Q\), \(K\), and \(V\) from HBM into a circular buffer in shared memory. *Consumer warp groups* dedicate all their registers and execution units to heavy =wgmma= matrix multiplications and online softmax updates.
+
+- *Ping-pong scheduling and softmax interleaving.* Computing exponentials for online softmax runs on the SM's Special Function Units (SFUs), which have far lower throughput than Tensor Cores. FlashAttention-3 interleaves two warp groups in a ping-pong schedule so that while one warp group computes exponentials and rescaling for block \(j\), the other warp group keeps the Tensor Cores saturated on =wgmma= for block \(j + 1\), hiding SFU latency almost completely.
+
+- *FP8 incoherent processing via Hadamard transforms.* Transformer activations notoriously contain sharp channel-wise outlier spikes that ruin naive FP8 quantisation. Before quantising \(Q\) and \(K\) blocks into FP8, FlashAttention-3 multiplies them by a fast, orthogonal *randomised Hadamard transform* (\(H\), where \(H H^T = I\)). Because orthogonal rotations preserve inner products (\((QH)(KH)^T = Q K^T\)), the attention scores remain mathematically identical, yet outlier energy is spread smoothly across all dimensions before block-wise FP8 quantisation. That simple geometric trick cuts FP8 numerical error (RMSE) by roughly \(2.6\times\) compared with baseline FP8 attention.
+
+*** CUTLASS and CuTe Layout Algebra
+:PROPERTIES:
+:CUSTOM_ID: cutlass-and-cute-layout-algebra
+:END:
+- Orchestrating TMA descriptors, swizzled shared memory, cluster multicasts, =wgmma= pipelines, and Blackwell TMEM allocations by hand in raw PTX or CUDA C++ is notoriously error-prone. *CUTLASS* (NVIDIA's open-source C++ template library for GEMM and attention kernels) addresses this with *CuTe*, a mathematical *layout algebra* that represents every memory hierarchy (HBM, shared memory, registers, and TMEM) as composable =(shape, stride)= tuples.
+
+- Instead of scattering fragile index arithmetic across nested loops, CuTe lets kernel authors express tiling, bank-conflict-free swizzling, and thread-to-fragment partitioning as algebraic transformations on layouts. Modern libraries such as FlashAttention-3 and high-performance inference engines build directly on CUTLASS and CuTe so the same mathematical abstractions carry cleanly from Ampere to Hopper and Blackwell.
+
+** Coding Tasks (compile with nvcc)
+:PROPERTIES:
+:CUSTOM_ID: coding-tasks-compile-with-nvcc
+:END:
+1. Write a CUDA kernel that applies ReLU to an array. Measure the time including memory transfers. This teaches kernel writing, cudaMalloc/cudaMemcpy, and the host↔device transfer bottleneck.
+
+   *CUDA C++*
+
+   #+begin_src cpp
+   // task1_relu.cu
+   // Compile: nvcc -O3 -o task1_relu task1_relu.cu
+
+   #include <stdio.h>
+   #include <stdlib.h>
+   #include <cuda_runtime.h>
+
+   __global__ void relu_kernel(const float* input, float* output, int n) {
+       int idx = blockIdx.x * blockDim.x + threadIdx.x;
+       if (idx < n) {
+           output[idx] = input[idx] > 0.0f ? input[idx] : 0.0f;
+       }
+   }
+
+   int main() {
+       const int N = 1 << 24;  // ~16M elements
+       size_t bytes = N * sizeof(float);
+
+       // Allocate host memory
+       float* h_input  = (float*)malloc(bytes);
+       float* h_output = (float*)malloc(bytes);
+       for (int i = 0; i < N; i++) {
+           h_input[i] = (float)(i % 100) - 50.0f;  // mix of positive and negative
+       }
+
+       // Allocate device memory
+       float *d_input, *d_output;
+       cudaMalloc(&d_input, bytes);
+       cudaMalloc(&d_output, bytes);
+
+       // Time the full pipeline: copy to GPU, compute, copy back
+       cudaEvent_t start, stop;
+       cudaEventCreate(&start);
+       cudaEventCreate(&stop);
+
+       cudaEventRecord(start);
+       cudaMemcpy(d_input, h_input, bytes, cudaMemcpyHostToDevice);
+
+       int block_size = 256;
+       int grid_size = (N + block_size - 1) / block_size;
+       relu_kernel<<<grid_size, block_size>>>(d_input, d_output, N);
+
+       cudaMemcpy(h_output, d_output, bytes, cudaMemcpyDeviceToHost);
+       cudaEventRecord(stop);
+       cudaEventSynchronize(stop);
+
+       float ms = 0;
+       cudaEventElapsedTime(&ms, start, stop);
+
+       // Verify
+       int errors = 0;
+       for (int i = 0; i < N; i++) {
+           float expected = h_input[i] > 0.0f ? h_input[i] : 0.0f;
+           if (h_output[i] != expected) errors++;
+       }
+
+       printf("Time (including transfers): %.2f ms\n", ms);
+       printf("Bandwidth: %.1f GB/s\n", 2.0 * bytes / ms / 1e6);  // read + write
+       printf("Errors: %d / %d\n", errors, N);
+
+       cudaFree(d_input); cudaFree(d_output);
+       free(h_input); free(h_output);
+       return 0;
+   }
+   #+end_src
+
+   *CUDA Rust (cuda-oxide)*
+
+   #+begin_src rust
+   // task1_relu — build and run with: cargo oxide run --release
+   use cuda_core::{CudaContext, DeviceBuffer, LaunchConfig};
+   use cuda_device::{DisjointSlice, cuda_module, kernel, thread};
+   use std::time::Instant;
+
+   #[cuda_module]
+   mod kernels {
+       use super::*;
+
+       #[kernel]
+       pub fn relu_kernel(input: &[f32], mut output: DisjointSlice<f32>) {
+           let idx = thread::index_1d();
+           let i = idx.get();
+           if let Some(out) = output.get_mut(idx) {
+               *out = if input[i] > 0.0 { input[i] } else { 0.0 };
+           }
+       }
+   }
+
+   fn main() -> Result<(), Box<dyn std::error::Error>> {
+       const N: usize = 1 << 24;  // ~16M elements
+       let bytes = N * std::mem::size_of::<f32>();
+       let h_input: Vec<f32> = (0..N).map(|i| (i % 100) as f32 - 50.0).collect();
+
+       let ctx = CudaContext::new(0)?;
+       let stream = ctx.default_stream();
+       let module = kernels::load(&ctx)?;
+       let mut d_output = DeviceBuffer::<f32>::zeroed(&stream, N)?;
+
+       // Time the full pipeline: copy to GPU, compute, copy back
+       let start = Instant::now();
+       let d_input = DeviceBuffer::from_host(&stream, &h_input)?;
+       unsafe {
+           module.relu_kernel(&stream, LaunchConfig::for_num_elems(N as u32), &d_input, &mut d_output)?;
+       }
+       let h_output = d_output.to_host_vec(&stream)?;
+       let ms = start.elapsed().as_secs_f64() * 1000.0;
+
+       let errors = h_input
+           .iter()
+           .zip(&h_output)
+           .filter(|&(&inp, &out)| out != inp.max(0.0))
+           .count();
+
+       println!("Time (including transfers): {ms:.2} ms");
+       println!("Bandwidth: {:.1} GB/s", 2.0 * bytes as f64 / ms / 1e6);
+       println!("Errors: {errors} / {N}");
+       Ok(())
+   }
+   #+end_src
+
+2. Write a tiled matrix multiply in CUDA using shared memory. Compare the performance against a naive (non-tiled) version. This teaches shared memory, =__syncthreads=, and why tiling matters.
+
+   *CUDA C++*
+
+   #+begin_src cpp
+   // task2_matmul.cu
+   // Compile: nvcc -O3 -o task2_matmul task2_matmul.cu
+
+   #include <stdio.h>
+   #include <cuda_runtime.h>
+
+   #define TILE 16
+
+   // Naive matmul: each thread computes one element of C
+   __global__ void matmul_naive(const float* A, const float* B, float* C, int N) {
+       int row = blockIdx.y * blockDim.y + threadIdx.y;
+       int col = blockIdx.x * blockDim.x + threadIdx.x;
+       if (row < N && col < N) {
+           float sum = 0.0f;
+           for (int k = 0; k < N; k++) {
+               sum += A[row * N + k] * B[k * N + col];
+           }
+           C[row * N + col] = sum;
+       }
+   }
+
+   // Tiled matmul: use shared memory to reduce global memory accesses
+   __global__ void matmul_tiled(const float* A, const float* B, float* C, int N) {
+       __shared__ float sA[TILE][TILE];
+       __shared__ float sB[TILE][TILE];
+
+       int row = blockIdx.y * TILE + threadIdx.y;
+       int col = blockIdx.x * TILE + threadIdx.x;
+       float sum = 0.0f;
+
+       for (int t = 0; t < (N + TILE - 1) / TILE; t++) {
+           sA[threadIdx.y][threadIdx.x] = (row < N && t*TILE+threadIdx.x < N)
+               ? A[row * N + t*TILE + threadIdx.x] : 0.0f;
+           sB[threadIdx.y][threadIdx.x] = (t*TILE+threadIdx.y < N && col < N)
+               ? B[(t*TILE + threadIdx.y) * N + col] : 0.0f;
+
+           __syncthreads();
+           for (int k = 0; k < TILE; k++)
+               sum += sA[threadIdx.y][k] * sB[k][threadIdx.x];
+           __syncthreads();
+       }
+
+       if (row < N && col < N)
+           C[row * N + col] = sum;
+   }
+
+   int main() {
+       const int N = 1024;
+       size_t bytes = N * N * sizeof(float);
+
+       float *d_A, *d_B, *d_C;
+       cudaMalloc(&d_A, bytes); cudaMalloc(&d_B, bytes); cudaMalloc(&d_C, bytes);
+
+       // Initialise with ones (easy to verify: C should be all N)
+       float* h_A = new float[N*N];
+       for (int i = 0; i < N*N; i++) h_A[i] = 1.0f;
+       cudaMemcpy(d_A, h_A, bytes, cudaMemcpyHostToDevice);
+       cudaMemcpy(d_B, h_A, bytes, cudaMemcpyHostToDevice);
+
+       dim3 block(TILE, TILE);
+       dim3 grid((N+TILE-1)/TILE, (N+TILE-1)/TILE);
+
+       // Benchmark naive
+       cudaEvent_t start, stop;
+       cudaEventCreate(&start); cudaEventCreate(&stop);
+
+       cudaEventRecord(start);
+       for (int i = 0; i < 10; i++)
+           matmul_naive<<<grid, block>>>(d_A, d_B, d_C, N);
+       cudaEventRecord(stop);
+       cudaEventSynchronize(stop);
+       float naive_ms; cudaEventElapsedTime(&naive_ms, start, stop);
+
+       // Benchmark tiled
+       cudaEventRecord(start);
+       for (int i = 0; i < 10; i++)
+           matmul_tiled<<<grid, block>>>(d_A, d_B, d_C, N);
+       cudaEventRecord(stop);
+       cudaEventSynchronize(stop);
+       float tiled_ms; cudaEventElapsedTime(&tiled_ms, start, stop);
+
+       double gflops_naive = 2.0 * N * N * N * 10 / naive_ms / 1e6;
+       double gflops_tiled = 2.0 * N * N * N * 10 / tiled_ms / 1e6;
+
+       printf("Naive:  %.2f ms, %.1f GFLOPS\n", naive_ms/10, gflops_naive);
+       printf("Tiled:  %.2f ms, %.1f GFLOPS\n", tiled_ms/10, gflops_tiled);
+       printf("Speedup: %.1fx\n", naive_ms / tiled_ms);
+
+       cudaFree(d_A); cudaFree(d_B); cudaFree(d_C);
+       delete[] h_A;
+       return 0;
+   }
+   #+end_src
+
+   *CUDA Rust (cuda-oxide)*
+
+   #+begin_src rust
+   // task2_matmul — build and run with: cargo oxide run --release
+   use cuda_core::{CudaContext, DeviceBuffer, LaunchConfig};
+   use cuda_device::{SharedArray, cuda_module, kernel, thread};
+   use std::time::Instant;
+
+   const TILE: usize = 16;
+
+   #[cuda_module]
+   mod kernels {
+       use super::*;
+
+       #[kernel]
+       pub fn matmul_naive(a: &[f32], b: &[f32], c: &mut [f32], n: usize) {
+           let row = (thread::blockIdx_y() * thread::blockDim_y() + thread::threadIdx_y()) as usize;
+           let col = (thread::blockIdx_x() * thread::blockDim_x() + thread::threadIdx_x()) as usize;
+           if row < n && col < n {
+               let mut sum = 0.0f32;
+               for k in 0..n {
+                   sum += a[row * n + k] * b[k * n + col];
+               }
+               c[row * n + col] = sum;
+           }
+       }
+
+       #[kernel]
+       pub fn matmul_tiled(a: &[f32], b: &[f32], c: &mut [f32], n: usize) {
+           static mut SA: SharedArray<f32, { TILE * TILE }> = SharedArray::UNINIT;
+           static mut SB: SharedArray<f32, { TILE * TILE }> = SharedArray::UNINIT;
+
+           let ty = thread::threadIdx_y() as usize;
+           let tx = thread::threadIdx_x() as usize;
+           let row = thread::blockIdx_y() as usize * TILE + ty;
+           let col = thread::blockIdx_x() as usize * TILE + tx;
+           let mut sum = 0.0f32;
+
+           for t in 0..n.div_ceil(TILE) {
+               unsafe {
+                   SA[ty * TILE + tx] =
+                       if row < n && t * TILE + tx < n { a[row * n + t * TILE + tx] } else { 0.0 };
+                   SB[ty * TILE + tx] =
+                       if t * TILE + ty < n && col < n { b[(t * TILE + ty) * n + col] } else { 0.0 };
+               }
+               thread::sync_threads();
+               for k in 0..TILE {
+                   sum += unsafe { SA[ty * TILE + k] * SB[k * TILE + tx] };
+               }
+               thread::sync_threads();
+           }
+
+           if row < n && col < n {
+               c[row * n + col] = sum;
+           }
+       }
+   }
+
+   fn main() -> Result<(), Box<dyn std::error::Error>> {
+       const N: usize = 1024;
+       let h_a = vec![1.0f32; N * N];
+
+       let ctx = CudaContext::new(0)?;
+       let stream = ctx.default_stream();
+       let d_a = DeviceBuffer::from_host(&stream, &h_a)?;
+       let d_b = DeviceBuffer::from_host(&stream, &h_a)?;
+       let mut d_c = DeviceBuffer::<f32>::zeroed(&stream, N * N)?;
+       let module = kernels::load(&ctx)?;
+
+       let grid = N.div_ceil(TILE) as u32;
+       let cfg = LaunchConfig {
+           grid_dim: (grid, grid, 1),
+           block_dim: (TILE as u32, TILE as u32, 1),
+           shared_mem_bytes: 0,
+       };
+
+       let start = Instant::now();
+       for _ in 0..10 {
+           unsafe { module.matmul_naive(&stream, cfg, &d_a, &d_b, &mut d_c, N)? };
+       }
+       stream.synchronize()?;
+       let naive_ms = start.elapsed().as_secs_f64() * 1000.0;
+
+       let start = Instant::now();
+       for _ in 0..10 {
+           unsafe { module.matmul_tiled(&stream, cfg, &d_a, &d_b, &mut d_c, N)? };
+       }
+       stream.synchronize()?;
+       let tiled_ms = start.elapsed().as_secs_f64() * 1000.0;
+
+       let ops = 2.0 * (N as f64).powi(3) * 10.0;
+       println!("Naive:  {:.2} ms, {:.1} GFLOPS", naive_ms / 10.0, ops / naive_ms / 1e6);
+       println!("Tiled:  {:.2} ms, {:.1} GFLOPS", tiled_ms / 10.0, ops / tiled_ms / 1e6);
+       println!("Speedup: {:.1}x", naive_ms / tiled_ms);
+       Ok(())
+   }
+   #+end_src
+
+3. Demonstrate warp divergence. Write a kernel where threads in the same warp take different branches, and compare against a branchless version.
+
+   *CUDA C++*
+
+   #+begin_src cpp
+   // task3_divergence.cu
+   // Compile: nvcc -O3 -o task3_diverge task3_divergence.cu
+
+   #include <stdio.h>
+   #include <cuda_runtime.h>
+
+   // BAD: warp divergence — even/odd threads take different paths
+   __global__ void divergent_kernel(float* data, int n) {
+       int idx = blockIdx.x * blockDim.x + threadIdx.x;
+       if (idx < n) {
+           if (idx % 2 == 0) {
+               data[idx] = data[idx] * 2.0f + 1.0f;
+           } else {
+               data[idx] = data[idx] * 0.5f - 1.0f;
+           }
+       }
+   }
+
+   // GOOD: branchless — all threads execute the same instruction
+   __global__ void branchless_kernel(float* data, int n) {
+       int idx = blockIdx.x * blockDim.x + threadIdx.x;
+       if (idx < n) {
+           float scale = (idx % 2 == 0) ? 2.0f : 0.5f;
+           float offset = (idx % 2 == 0) ? 1.0f : -1.0f;
+           data[idx] = data[idx] * scale + offset;
+       }
+   }
+
+   int main() {
+       const int N = 1 << 24;
+       float* d_data;
+       cudaMalloc(&d_data, N * sizeof(float));
+       cudaMemset(d_data, 0, N * sizeof(float));
+
+       int block = 256, grid = (N + block - 1) / block;
+
+       cudaEvent_t start, stop;
+       cudaEventCreate(&start); cudaEventCreate(&stop);
+
+       // Divergent
+       cudaEventRecord(start);
+       for (int i = 0; i < 100; i++)
+           divergent_kernel<<<grid, block>>>(d_data, N);
+       cudaEventRecord(stop);
+       cudaEventSynchronize(stop);
+       float div_ms; cudaEventElapsedTime(&div_ms, start, stop);
+
+       // Branchless
+       cudaEventRecord(start);
+       for (int i = 0; i < 100; i++)
+           branchless_kernel<<<grid, block>>>(d_data, N);
+       cudaEventRecord(stop);
+       cudaEventSynchronize(stop);
+       float nodiv_ms; cudaEventElapsedTime(&nodiv_ms, start, stop);
+
+       printf("Divergent:  %.2f ms\n", div_ms / 100);
+       printf("Branchless: %.2f ms\n", nodiv_ms / 100);
+       printf("Speedup:    %.2fx\n", div_ms / nodiv_ms);
+
+       cudaFree(d_data);
+       return 0;
+   }
+   #+end_src
+
+   *CUDA Rust (cuda-oxide)*
+
+   #+begin_src rust
+   // task3_divergence — build and run with: cargo oxide run --release
+   use cuda_core::{CudaContext, DeviceBuffer, LaunchConfig};
+   use cuda_device::{DisjointSlice, cuda_module, kernel, thread};
+   use std::time::Instant;
+
+   #[cuda_module]
+   mod kernels {
+       use super::*;
+
+       // BAD: warp divergence — even/odd threads take different paths
+       #[kernel]
+       pub fn divergent_kernel(mut data: DisjointSlice<f32>) {
+           let idx = thread::index_1d();
+           let i = idx.get();
+           if let Some(val) = data.get_mut(idx) {
+               if i % 2 == 0 {
+                   *val = *val * 2.0 + 1.0;
+               } else {
+                   *val = *val * 0.5 - 1.0;
+               }
+           }
+       }
+
+       // GOOD: branchless — all threads execute the same instruction
+       #[kernel]
+       pub fn branchless_kernel(mut data: DisjointSlice<f32>) {
+           let idx = thread::index_1d();
+           let i = idx.get();
+           if let Some(val) = data.get_mut(idx) {
+               let scale = if i % 2 == 0 { 2.0f32 } else { 0.5f32 };
+               let offset = if i % 2 == 0 { 1.0f32 } else { -1.0f32 };
+               *val = *val * scale + offset;
+           }
+       }
+   }
+
+   fn main() -> Result<(), Box<dyn std::error::Error>> {
+       const N: usize = 1 << 24;
+       let ctx = CudaContext::new(0)?;
+       let stream = ctx.default_stream();
+       let mut d_data = DeviceBuffer::<f32>::zeroed(&stream, N)?;
+       let module = kernels::load(&ctx)?;
+       let cfg = LaunchConfig::for_num_elems(N as u32);
+
+       let start = Instant::now();
+       for _ in 0..100 {
+           unsafe { module.divergent_kernel(&stream, cfg, &mut d_data)? };
+       }
+       stream.synchronize()?;
+       let div_ms = start.elapsed().as_secs_f64() * 1000.0;
+
+       let start = Instant::now();
+       for _ in 0..100 {
+           unsafe { module.branchless_kernel(&stream, cfg, &mut d_data)? };
+       }
+       stream.synchronize()?;
+       let nodiv_ms = start.elapsed().as_secs_f64() * 1000.0;
+
+       println!("Divergent:  {:.2} ms", div_ms / 100.0);
+       println!("Branchless: {:.2} ms", nodiv_ms / 100.0);
+       println!("Speedup:    {:.2}x", div_ms / nodiv_ms);
+       Ok(())
+   }
+   #+end_src

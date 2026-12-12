@@ -43,6 +43,14 @@ Over the past years working in AI/ML, I filled notebooks with intuition first, r
 | 25 | [Quantum Machine Learning](chapter%2025%20-%20quantum%20machine%20learning/01.%20quantum%20computing%20foundations.md) | qubits, Bloch sphere, entanglement, quantum gates & circuits, variational circuits, parameter-shift gradients, quantum kernels, QCNNs, QCBMs, barren plateaus, NISQ & error correction | Available |
 | 26 | [Neuromorphic Computing](chapter%2026%20-%20neuromorphic%20computing/01.%20event-driven%20computing%20and%20hardware%20bottlenecks.md) | event-driven computing, AER, spiking neural networks, surrogate gradients, e-prop, Loihi/NorthPole/SpiNNaker, memristor crossbars, DVS event cameras, edge neuromorphic systems | Available |
 
+## Converting to Org mode
+`md2org.sh` converts every Markdown file under a directory to a sibling `.org` file using [pandoc](https://pandoc.org/). It flattens MkDocs tabs (`=== "PyTorch"`) so code blocks become proper `#+begin_src` blocks.
+```bash
+./md2org.sh          # convert all .md files under the current directory
+./md2org.sh path/    # convert a specific directory
+./md2org.sh -d       # also delete each .md after it converts successfully
+```
+
 ## Citation
 ```bibtex
 @book{ndubuaku2025compendium,

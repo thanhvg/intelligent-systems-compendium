@@ -1,0 +1,1190 @@
+* Sorting, Search, and Algorithm Design
+:PROPERTIES:
+:CUSTOM_ID: sorting-search-and-algorithm-design
+:END:
+/Sorting and searching are the most fundamental algorithmic operations. This file covers sorting algorithms, binary search patterns, divide and conquer, greedy algorithms, dynamic programming, backtracking, and probabilistic data structures for billion-scale systems./
+
+- Every data structure enables algorithms, and every algorithm relies on data structures. This file covers the *design paradigms*: the high-level strategies for solving problems. Once you recognise which paradigm applies, the implementation follows naturally.
+
+** Sorting Algorithms
+:PROPERTIES:
+:CUSTOM_ID: sorting-algorithms
+:END:
+- Sorting is the most studied problem in computer science. Understanding the algorithms builds intuition for recursion, divide-and-conquer, and complexity analysis.
+
+| Algorithm      | Best            | Average         | Worst           | Space         | Stable? |
+|----------------+-----------------+-----------------+-----------------+---------------+---------|
+| Bubble sort    | \(O(n)\)        | \(O(n^2)\)      | \(O(n^2)\)      | \(O(1)\)      | Yes     |
+| Insertion sort | \(O(n)\)        | \(O(n^2)\)      | \(O(n^2)\)      | \(O(1)\)      | Yes     |
+| Merge sort     | \(O(n \log n)\) | \(O(n \log n)\) | \(O(n \log n)\) | \(O(n)\)      | Yes     |
+| Quick sort     | \(O(n \log n)\) | \(O(n \log n)\) | \(O(n^2)\)      | \(O(\log n)\) | No      |
+| Heap sort      | \(O(n \log n)\) | \(O(n \log n)\) | \(O(n \log n)\) | \(O(1)\)      | No      |
+| Counting sort  | \(O(n + k)\)    | \(O(n + k)\)    | \(O(n + k)\)    | \(O(k)\)      | Yes     |
+| Radix sort     | \(O(d(n + k))\) | \(O(d(n + k))\) | \(O(d(n + k))\) | \(O(n + k)\)  | Yes     |
+
+- *Stable* means equal elements preserve their relative order. This matters when sorting by multiple keys.
+
+- The *lower bound* for comparison-based sorting is \(\Omega(n \log n)\). The proof uses decision trees (chapter 16): any comparison sort must distinguish all \(n!\) permutations, requiring at least \(\log_2(n!)  = \Omega(n \log n)\) comparisons. Counting sort and radix sort beat this by not comparing elements.
+
+*** Merge Sort
+:PROPERTIES:
+:CUSTOM_ID: merge-sort
+:END:
+- Divide the array in half, recursively sort each half, then merge the sorted halves. \(O(n \log n)\) always, \(O(n)\) extra space.
+
+*Python*
+
+#+begin_src python
+def merge_sort(arr):
+    if len(arr) <= 1:
+        return arr
+
+    mid = len(arr) // 2
+    left = merge_sort(arr[:mid])
+    right = merge_sort(arr[mid:])
+
+    return merge(left, right)
+
+def merge(left, right):
+    result = []
+    i = j = 0
+    while i < len(left) and j < len(right):
+        if left[i] <= right[j]:  # <= for stability
+            result.append(left[i])
+            i += 1
+        else:
+            result.append(right[j])
+            j += 1
+    result.extend(left[i:])
+    result.extend(right[j:])
+    return result
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+pub fn merge_sort(arr: &[i32]) -> Vec<i32> {
+    if arr.len() <= 1 {
+        return arr.to_vec();
+    }
+
+    let mid = arr.len() / 2;
+    let left = merge_sort(&arr[..mid]);
+    let right = merge_sort(&arr[mid..]);
+
+    merge(&left, &right)
+}
+
+fn merge(left: &[i32], right: &[i32]) -> Vec<i32> {
+    let mut result = Vec::with_capacity(left.len() + right.len());
+    let (mut i, mut j) = (0, 0);
+
+    while i < left.len() && j < right.len() {
+        if left[i] <= right[j] { // <= for stability
+            result.push(left[i]);
+            i += 1;
+        } else {
+            result.push(right[j]);
+            j += 1;
+        }
+    }
+    result.extend_from_slice(&left[i..]);
+    result.extend_from_slice(&right[j..]);
+    result
+}
+#+end_src
+
+- *Pitfall*: using =<= instead of =<== in the merge breaks stability (equal elements from the right half would come before those from the left).
+
+*** Quick Sort
+:PROPERTIES:
+:CUSTOM_ID: quick-sort
+:END:
+- Pick a *pivot*, partition elements into "less than pivot" and "greater than pivot," recursively sort each partition. \(O(n \log n)\) average, \(O(n^2)\) worst case (when the pivot is always the smallest or largest element).
+
+*Python*
+
+#+begin_src python
+def quicksort(arr, lo=0, hi=None):
+    if hi is None:
+        hi = len(arr) - 1
+    if lo >= hi:
+        return
+
+    pivot_idx = partition(arr, lo, hi)
+    quicksort(arr, lo, pivot_idx - 1)
+    quicksort(arr, pivot_idx + 1, hi)
+
+def partition(arr, lo, hi):
+    pivot = arr[hi]  # Lomuto: pivot is last element
+    i = lo
+    for j in range(lo, hi):
+        if arr[j] < pivot:
+            arr[i], arr[j] = arr[j], arr[i]
+            i += 1
+    arr[i], arr[hi] = arr[hi], arr[i]
+    return i
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+pub fn quicksort(arr: &mut [i32]) {
+    if arr.len() <= 1 {
+        return;
+    }
+    quicksort_range(arr, 0, arr.len() - 1);
+}
+
+fn quicksort_range(arr: &mut [i32], lo: usize, hi: usize) {
+    if lo >= hi {
+        return;
+    }
+
+    let pivot_idx = partition(arr, lo, hi);
+    if pivot_idx > 0 {
+        quicksort_range(arr, lo, pivot_idx - 1);
+    }
+    quicksort_range(arr, pivot_idx + 1, hi);
+}
+
+fn partition(arr: &mut [i32], lo: usize, hi: usize) -> usize {
+    let pivot = arr[hi]; // Lomuto: pivot is last element
+    let mut i = lo;
+    for j in lo..hi {
+        if arr[j] < pivot {
+            arr.swap(i, j);
+            i += 1;
+        }
+    }
+    arr.swap(i, hi);
+    i
+}
+#+end_src
+
+- *Pivot strategies*: last element (simple, bad for sorted input), random (expected \(O(n \log n)\)), median-of-three (practical choice). Always prefer random pivot in interviews to avoid worst-case discussion.
+
+- *Pitfall*: quicksort's \(O(n^2)\) worst case occurs on already-sorted arrays with first/last pivot. In practice, random pivot or median-of-three eliminates this.
+
+*** Counting Sort
+:PROPERTIES:
+:CUSTOM_ID: counting-sort
+:END:
+- When values are integers in a known range \([0, k)\), count occurrences and reconstruct: \(O(n + k)\) time. Not comparison-based, so it can beat \(O(n \log n)\).
+
+*Python*
+
+#+begin_src python
+def counting_sort(arr, k):
+    count = [0] * k
+    for x in arr:
+        count[x] += 1
+    result = []
+    for val in range(k):
+        result.extend([val] * count[val])
+    return result
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+pub fn counting_sort(arr: &[usize], k: usize) -> Vec<usize> {
+    let mut count = vec![0usize; k];
+    for &x in arr {
+        count[x] += 1;
+    }
+    let mut result = Vec::with_capacity(arr.len());
+    for (val, &c) in count.iter().enumerate() {
+        result.extend(std::iter::repeat_n(val, c));
+    }
+    result
+}
+#+end_src
+
+- *When to use*: the range \(k\) is not much larger than \(n\). If \(k = O(n)\), this is \(O(n)\). If \(k \gg n\) (e.g., sorting 10 numbers in range \([0, 10^9]\)), counting sort wastes memory.
+
+--------------
+
+** Pattern: Binary Search
+:PROPERTIES:
+:CUSTOM_ID: pattern-binary-search
+:END:
+- Binary search finds a target in a sorted array in \(O(\log n)\) by repeatedly halving the search space. But binary search is much more than "find a number in a sorted array." The general pattern is: *search on a monotonic condition*.
+
+- *Template* (the one that avoids off-by-one errors):
+
+*Python*
+
+#+begin_src python
+def binary_search(arr, target):
+    lo, hi = 0, len(arr) - 1
+
+    while lo <= hi:
+        mid = lo + (hi - lo) // 2  # avoids overflow in other languages
+        if arr[mid] == target:
+            return mid
+        elif arr[mid] < target:
+            lo = mid + 1
+        else:
+            hi = mid - 1
+
+    return -1  # not found
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+use std::cmp::Ordering;
+
+pub fn binary_search(arr: &[i32], target: i32) -> Option<usize> {
+    if arr.is_empty() {
+        return None;
+    }
+    let (mut lo, mut hi) = (0, arr.len() - 1);
+
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2; // avoids overflow
+        match arr[mid].cmp(&target) {
+            Ordering::Equal => return Some(mid),
+            Ordering::Less => lo = mid + 1,
+            Ordering::Greater => {
+                if mid == 0 {
+                    break;
+                }
+                hi = mid - 1;
+            }
+        }
+    }
+
+    None // not found
+}
+#+end_src
+
+- *Lower bound* (first element \(\geq\) target):
+
+*Python*
+
+#+begin_src python
+def lower_bound(arr, target):
+    lo, hi = 0, len(arr)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if arr[mid] < target:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+pub fn lower_bound(arr: &[i32], target: i32) -> usize {
+    let (mut lo, mut hi) = (0, arr.len());
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if arr[mid] < target {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+#+end_src
+
+- *Pitfall*: the difference between =lo <= hi= and =lo < hi=, and between =hi = mid= and =hi = mid - 1=, determines whether you find the exact match or the boundary. Draw it out with a 2-element array to verify.
+
+*** Easy: Binary Search
+:PROPERTIES:
+:CUSTOM_ID: easy-binary-search
+:END:
+- The standard problem. Use the template above.
+
+*** Medium: Search in Rotated Sorted Array
+:PROPERTIES:
+:CUSTOM_ID: medium-search-in-rotated-sorted-array
+:END:
+- *Problem*: a sorted array is rotated at some pivot. Find a target.
+
+- *Pattern*: at each step, one half is always sorted. Determine which half is sorted, and check if the target lies in that half.
+
+*Python*
+
+#+begin_src python
+def search_rotated(nums, target):
+    lo, hi = 0, len(nums) - 1
+
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if nums[mid] == target:
+            return mid
+
+        # left half is sorted
+        if nums[lo] <= nums[mid]:
+            if nums[lo] <= target < nums[mid]:
+                hi = mid - 1
+            else:
+                lo = mid + 1
+        # right half is sorted
+        else:
+            if nums[mid] < target <= nums[hi]:
+                lo = mid + 1
+            else:
+                hi = mid - 1
+
+    return -1
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+pub fn search_rotated(nums: &[i32], target: i32) -> Option<usize> {
+    if nums.is_empty() {
+        return None;
+    }
+    let (mut lo, mut hi) = (0, nums.len() - 1);
+
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        if nums[mid] == target {
+            return Some(mid);
+        }
+
+        // left half is sorted
+        if nums[lo] <= nums[mid] {
+            if nums[lo] <= target && target < nums[mid] {
+                if mid == 0 {
+                    break;
+                }
+                hi = mid - 1;
+            } else {
+                lo = mid + 1;
+            }
+        // right half is sorted
+        } else if nums[mid] < target && target <= nums[hi] {
+            lo = mid + 1;
+        } else {
+            if mid == 0 {
+                break;
+            }
+            hi = mid - 1;
+        }
+    }
+
+    None
+}
+#+end_src
+
+- *Pitfall*: the =<== in =nums[lo] <= nums[mid]= (not =<=) is critical. When =lo == mid= (2 elements left), we must correctly identify the sorted half.
+
+*** Hard: Median of Two Sorted Arrays
+:PROPERTIES:
+:CUSTOM_ID: hard-median-of-two-sorted-arrays
+:END:
+- *Problem*: find the median of two sorted arrays in \(O(\log(m + n))\).
+
+- *Pattern*: binary search on the partition point of the smaller array. The partition divides both arrays such that all elements on the left are smaller than all elements on the right.
+
+*Python*
+
+#+begin_src python
+def find_median(nums1, nums2):
+    if len(nums1) > len(nums2):
+        nums1, nums2 = nums2, nums1  # ensure nums1 is shorter
+
+    m, n = len(nums1), len(nums2)
+    lo, hi = 0, m
+    half = (m + n + 1) // 2
+
+    while lo <= hi:
+        i = (lo + hi) // 2          # partition point in nums1
+        j = half - i                 # partition point in nums2
+
+        left1 = nums1[i - 1] if i > 0 else float('-inf')
+        right1 = nums1[i] if i < m else float('inf')
+        left2 = nums2[j - 1] if j > 0 else float('-inf')
+        right2 = nums2[j] if j < n else float('inf')
+
+        if left1 <= right2 and left2 <= right1:
+            # correct partition
+            if (m + n) % 2 == 1:
+                return max(left1, left2)
+            return (max(left1, left2) + min(right1, right2)) / 2
+        elif left1 > right2:
+            hi = i - 1
+        else:
+            lo = i + 1
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+pub fn find_median(nums1: &[i32], nums2: &[i32]) -> f64 {
+    let (nums1, nums2) = if nums1.len() > nums2.len() {
+        (nums2, nums1) // ensure nums1 is shorter
+    } else {
+        (nums1, nums2)
+    };
+
+    let (m, n) = (nums1.len(), nums2.len());
+    let (mut lo, mut hi) = (0, m);
+    let half = (m + n + 1) / 2;
+
+    while lo <= hi {
+        let i = (lo + hi) / 2; // partition point in nums1
+        let j = half - i;      // partition point in nums2
+
+        let left1 = if i > 0 { nums1[i - 1] as f64 } else { f64::NEG_INFINITY };
+        let right1 = if i < m { nums1[i] as f64 } else { f64::INFINITY };
+        let left2 = if j > 0 { nums2[j - 1] as f64 } else { f64::NEG_INFINITY };
+        let right2 = if j < n { nums2[j] as f64 } else { f64::INFINITY };
+
+        if left1 <= right2 && left2 <= right1 {
+            // correct partition
+            if (m + n) % 2 == 1 {
+                return left1.max(left2);
+            }
+            return (left1.max(left2) + right1.min(right2)) / 2.0;
+        } else if left1 > right2 {
+            hi = i - 1;
+        } else {
+            lo = i + 1;
+        }
+    }
+
+    unreachable!("input slices must be sorted and non-empty")
+}
+#+end_src
+
+- This is one of the hardest binary search problems. The key insight is that you are not searching for a value but for a *partition point* that satisfies a condition.
+
+*** Meta-Pattern: Binary Search on Answer
+:PROPERTIES:
+:CUSTOM_ID: meta-pattern-binary-search-on-answer
+:END:
+- Many problems that do not look like binary search can be solved by binary searching on the answer. If the answer is a number, and you can write a function =is_feasible(x)= that is monotonic (True for all \(x \geq\) optimal, or False for all \(x \geq\) optimal), then binary search over \(x\).
+
+- *Example*: "what is the minimum capacity of a ship to deliver all packages within \(d\) days?" Binary search on the capacity. For each candidate capacity, greedily check if all packages can be delivered in \(d\) days.
+
+*Python*
+
+#+begin_src python
+def ship_within_days(weights, days):
+    lo, hi = max(weights), sum(weights)
+
+    while lo < hi:
+        mid = (lo + hi) // 2
+        # can we ship with capacity mid in <= days?
+        current_load, num_days = 0, 1
+        for w in weights:
+            if current_load + w > mid:
+                num_days += 1
+                current_load = 0
+            current_load += w
+
+        if num_days <= days:
+            hi = mid
+        else:
+            lo = mid + 1
+
+    return lo
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+pub fn ship_within_days(weights: &[i32], days: i32) -> i32 {
+    let mut lo = *weights.iter().max().unwrap_or(&0);
+    let mut hi: i32 = weights.iter().sum();
+
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        // can we ship with capacity mid in <= days?
+        let (mut current_load, mut num_days) = (0, 1);
+        for &w in weights {
+            if current_load + w > mid {
+                num_days += 1;
+                current_load = 0;
+            }
+            current_load += w;
+        }
+
+        if num_days <= days {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+
+    lo
+}
+#+end_src
+
+--------------
+
+** Pattern: Greedy Algorithms
+:PROPERTIES:
+:CUSTOM_ID: pattern-greedy-algorithms
+:END:
+- A *greedy* algorithm makes the locally optimal choice at each step, hoping this leads to the globally optimal solution. Greedy works when the problem has *greedy choice property* (local optimum leads to global optimum) and *optimal substructure* (optimal solution contains optimal solutions to subproblems).
+
+*** Medium: Jump Game
+:PROPERTIES:
+:CUSTOM_ID: medium-jump-game
+:END:
+- *Problem*: given an array where =nums[i]= is the max jump length at position \(i\), determine if you can reach the last index.
+
+*Python*
+
+#+begin_src python
+def can_jump(nums):
+    max_reach = 0
+    for i, jump in enumerate(nums):
+        if i > max_reach:
+            return False  # cannot reach this position
+        max_reach = max(max_reach, i + jump)
+    return True
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+pub fn can_jump(nums: &[usize]) -> bool {
+    let mut max_reach = 0;
+    for (i, &jump) in nums.iter().enumerate() {
+        if i > max_reach {
+            return false; // cannot reach this position
+        }
+        max_reach = max_reach.max(i + jump);
+    }
+    true
+}
+#+end_src
+
+- *Why greedy works*: we only need to know the farthest reachable position. If the current position is beyond the farthest reach, we are stuck. Otherwise, we update the farthest reach.
+
+*** Medium: Merge Intervals
+:PROPERTIES:
+:CUSTOM_ID: medium-merge-intervals
+:END:
+- *Problem*: merge overlapping intervals.
+
+*Python*
+
+#+begin_src python
+def merge_intervals(intervals):
+    intervals.sort(key=lambda x: x[0])
+    merged = [intervals[0]]
+
+    for start, end in intervals[1:]:
+        if start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+
+    return merged
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+pub fn merge_intervals(mut intervals: Vec<[i32; 2]>) -> Vec<[i32; 2]> {
+    if intervals.is_empty() {
+        return Vec::new();
+    }
+    intervals.sort_by_key(|x| x[0]);
+    let mut merged = vec![intervals[0]];
+
+    for [start, end] in intervals.into_iter().skip(1) {
+        let last = merged.last_mut().unwrap();
+        if start <= last[1] {
+            last[1] = last[1].max(end);
+        } else {
+            merged.push([start, end]);
+        }
+    }
+
+    merged
+}
+#+end_src
+
+- *Pattern*: sort by start time, then merge greedily. If the current interval overlaps with the last merged one, extend it. Otherwise, start a new merged interval.
+
+- *Pitfall*: using =merged[-1][1] = end= instead of =merged[-1][1] = max(merged[-1][1], end)=. An interval can be fully contained within another (e.g., [1, 10] and [2, 5]).
+
+--------------
+
+** Pattern: Dynamic Programming
+:PROPERTIES:
+:CUSTOM_ID: pattern-dynamic-programming
+:END:
+- *Dynamic programming (DP)* solves problems by breaking them into overlapping subproblems, solving each subproblem once, and storing the results. It works when a problem has *optimal substructure* and *overlapping subproblems*.
+
+- *Two approaches*:
+
+  - *Top-down (memoisation)*: write the natural recursive solution, then cache results in a dictionary.
+  - *Bottom-up (tabulation)*: build a table from the smallest subproblems up.
+
+- *How to identify DP*: the problem asks for an optimum (min/max), counting, or existence, and the current decision depends on previous decisions. If you draw the recursion tree and see repeated subproblems, it is DP.
+
+*** Easy: Climbing Stairs
+:PROPERTIES:
+:CUSTOM_ID: easy-climbing-stairs
+:END:
+- *Problem*: \(n\) steps, you can climb 1 or 2 at a time. How many distinct ways?
+
+- This is Fibonacci: \(f(n) = f(n-1) + f(n-2)\).
+
+*Python*
+
+#+begin_src python
+def climb_stairs(n):
+    if n <= 2:
+        return n
+    a, b = 1, 2
+    for _ in range(3, n + 1):
+        a, b = b, a + b
+    return b
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+pub fn climb_stairs(n: u64) -> u64 {
+    if n <= 2 {
+        return n;
+    }
+    let (mut a, mut b) = (1, 2);
+    for _ in 3..=n {
+        (a, b) = (b, a + b);
+    }
+    b
+}
+#+end_src
+
+- \(O(n)\) time, \(O(1)\) space. The full memoisation table is not needed since each state depends only on the previous two.
+
+*** Medium: Coin Change
+:PROPERTIES:
+:CUSTOM_ID: medium-coin-change
+:END:
+- *Problem*: given coin denominations and a target amount, find the minimum number of coins needed.
+
+- *State*: =dp[amount]= = minimum coins to make =amount=.
+
+- *Transition*: =dp[amount] = min(dp[amount - coin] + 1)= for each coin.
+
+- *Base case*: =dp[0] = 0=.
+
+*Python*
+
+#+begin_src python
+def coin_change(coins, amount):
+    dp = [float('inf')] * (amount + 1)
+    dp[0] = 0
+
+    for a in range(1, amount + 1):
+        for coin in coins:
+            if coin <= a and dp[a - coin] + 1 < dp[a]:
+                dp[a] = dp[a - coin] + 1
+
+    return dp[amount] if dp[amount] != float('inf') else -1
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+pub fn coin_change(coins: &[usize], amount: usize) -> i32 {
+    let inf = amount + 1;
+    let mut dp = vec![inf; amount + 1];
+    dp[0] = 0;
+
+    for a in 1..=amount {
+        for &coin in coins {
+            if coin <= a && dp[a - coin] + 1 < dp[a] {
+                dp[a] = dp[a - coin] + 1;
+            }
+        }
+    }
+
+    if dp[amount] != inf { dp[amount] as i32 } else { -1 }
+}
+#+end_src
+
+- *Pitfall*: initialising with =float('inf')= (not 0 or -1). The minimum comparison only works if unreachable states are infinity.
+
+*** Medium: Longest Common Subsequence
+:PROPERTIES:
+:CUSTOM_ID: medium-longest-common-subsequence
+:END:
+- *Problem*: given two strings, find the length of their longest common subsequence.
+
+- *State*: =dp[i][j]= = LCS of =text1[:i]= and =text2[:j]=.
+
+- *Transition*: if =text1[i-1] == text2[j-1]=, then =dp[i][j] = dp[i-1][j-1] + 1=. Otherwise, =dp[i][j] = max(dp[i-1][j], dp[i][j-1])=.
+
+*Python*
+
+#+begin_src python
+def longest_common_subsequence(text1, text2):
+    m, n = len(text1), len(text2)
+    dp = [[0] * (n + 1) for _ in range(m + 1)]
+
+    for i in range(1, m + 1):
+        for j in range(1, n + 1):
+            if text1[i - 1] == text2[j - 1]:
+                dp[i][j] = dp[i - 1][j - 1] + 1
+            else:
+                dp[i][j] = max(dp[i - 1][j], dp[i][j - 1])
+
+    return dp[m][n]
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+pub fn longest_common_subsequence(text1: &str, text2: &str) -> usize {
+    let a: Vec<char> = text1.chars().collect();
+    let b: Vec<char> = text2.chars().collect();
+    let (m, n) = (a.len(), b.len());
+    let mut dp = vec![vec![0; n + 1]; m + 1];
+
+    for i in 1..=m {
+        for j in 1..=n {
+            if a[i - 1] == b[j - 1] {
+                dp[i][j] = dp[i - 1][j - 1] + 1;
+            } else {
+                dp[i][j] = dp[i - 1][j].max(dp[i][j - 1]);
+            }
+        }
+    }
+
+    dp[m][n]
+}
+#+end_src
+
+*** Hard: 0/1 Knapsack
+:PROPERTIES:
+:CUSTOM_ID: hard-01-knapsack
+:END:
+- *Problem*: given items with weights and values, and a capacity \(W\), maximise the total value without exceeding \(W\).
+
+- *State*: =dp[i][w]= = max value using first \(i\) items with capacity \(w\).
+
+- *Transition*: =dp[i][w] = max(dp[i-1][w], dp[i-1][w - weight[i]] + value[i])= (skip or take item \(i\)).
+
+*Python*
+
+#+begin_src python
+def knapsack(weights, values, capacity):
+    n = len(weights)
+    dp = [[0] * (capacity + 1) for _ in range(n + 1)]
+
+    for i in range(1, n + 1):
+        for w in range(capacity + 1):
+            dp[i][w] = dp[i - 1][w]  # skip item i
+            if weights[i - 1] <= w:
+                dp[i][w] = max(dp[i][w],
+                               dp[i - 1][w - weights[i - 1]] + values[i - 1])
+
+    return dp[n][capacity]
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+pub fn knapsack(weights: &[usize], values: &[i32], capacity: usize) -> i32 {
+    let n = weights.len();
+    let mut dp = vec![vec![0; capacity + 1]; n + 1];
+
+    for i in 1..=n {
+        for w in 0..=capacity {
+            dp[i][w] = dp[i - 1][w]; // skip item i
+            if weights[i - 1] <= w {
+                dp[i][w] = dp[i][w].max(dp[i - 1][w - weights[i - 1]] + values[i - 1]);
+            }
+        }
+    }
+
+    dp[n][capacity]
+}
+#+end_src
+
+- *Space optimisation*: since each row only depends on the previous row, use a 1D array and iterate \(w\) from right to left:
+
+*Python*
+
+#+begin_src python
+def knapsack_optimised(weights, values, capacity):
+    dp = [0] * (capacity + 1)
+    for i in range(len(weights)):
+        for w in range(capacity, weights[i] - 1, -1):  # right to left!
+            dp[w] = max(dp[w], dp[w - weights[i]] + values[i])
+    return dp[capacity]
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+pub fn knapsack_optimised(weights: &[usize], values: &[i32], capacity: usize) -> i32 {
+    let mut dp = vec![0; capacity + 1];
+    for i in 0..weights.len() {
+        for w in (weights[i]..=capacity).rev() { // right to left!
+            dp[w] = dp[w].max(dp[w - weights[i]] + values[i]);
+        }
+    }
+    dp[capacity]
+}
+#+end_src
+
+- *Pitfall*: iterating left to right in the 1D version allows using item \(i\) multiple times (unbounded knapsack). Right to left ensures each item is used at most once.
+
+--------------
+
+** Pattern: Backtracking
+:PROPERTIES:
+:CUSTOM_ID: pattern-backtracking
+:END:
+- *Backtracking* is exhaustive search with pruning. Build a solution incrementally, and abandon (backtrack) as soon as the partial solution cannot possibly lead to a valid complete solution.
+
+- *Template*:
+
+*Python*
+
+#+begin_src python
+def backtrack(candidates, path, result):
+    if is_solution(path):
+        result.append(path[:])  # copy!
+        return
+
+    for candidate in get_candidates(path):
+        if is_valid(candidate, path):
+            path.append(candidate)     # choose
+            backtrack(candidates, path, result)  # explore
+            path.pop()                 # unchoose (backtrack)
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+pub fn backtrack<T, FSol, FCand, FVal>(
+    path: &mut Vec<T>,
+    result: &mut Vec<Vec<T>>,
+    is_solution: &FSol,
+    get_candidates: &FCand,
+    is_valid: &FVal,
+) where
+    T: Clone,
+    FSol: Fn(&[T]) -> bool,
+    FCand: Fn(&[T]) -> Vec<T>,
+    FVal: Fn(&T, &[T]) -> bool,
+{
+    if is_solution(path) {
+        result.push(path.clone()); // copy!
+        return;
+    }
+
+    for candidate in get_candidates(path) {
+        if is_valid(&candidate, path) {
+            path.push(candidate); // choose
+            backtrack(path, result, is_solution, get_candidates, is_valid); // explore
+            path.pop(); // unchoose (backtrack)
+        }
+    }
+}
+#+end_src
+
+*** Medium: Subsets
+:PROPERTIES:
+:CUSTOM_ID: medium-subsets
+:END:
+*Python*
+
+#+begin_src python
+def subsets(nums):
+    result = []
+    def backtrack(start, path):
+        result.append(path[:])
+        for i in range(start, len(nums)):
+            path.append(nums[i])
+            backtrack(i + 1, path)
+            path.pop()
+    backtrack(0, [])
+    return result
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+pub fn subsets(nums: &[i32]) -> Vec<Vec<i32>> {
+    fn backtrack(
+        nums: &[i32],
+        start: usize,
+        path: &mut Vec<i32>,
+        result: &mut Vec<Vec<i32>>,
+    ) {
+        result.push(path.clone());
+        for i in start..nums.len() {
+            path.push(nums[i]);
+            backtrack(nums, i + 1, path, result);
+            path.pop();
+        }
+    }
+
+    let mut result = Vec::new();
+    backtrack(nums, 0, &mut Vec::new(), &mut result);
+    result
+}
+#+end_src
+
+*** Medium: Combination Sum
+:PROPERTIES:
+:CUSTOM_ID: medium-combination-sum
+:END:
+- *Problem*: find all unique combinations that sum to a target (elements can be reused).
+
+*Python*
+
+#+begin_src python
+def combination_sum(candidates, target):
+    result = []
+    def backtrack(start, path, remaining):
+        if remaining == 0:
+            result.append(path[:])
+            return
+        for i in range(start, len(candidates)):
+            if candidates[i] > remaining:
+                break  # prune: sorted, so all further candidates are too large
+            path.append(candidates[i])
+            backtrack(i, path, remaining - candidates[i])  # i, not i+1: reuse allowed
+            path.pop()
+
+    candidates.sort()  # sort for pruning
+    backtrack(0, [], target)
+    return result
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+pub fn combination_sum(mut candidates: Vec<i32>, target: i32) -> Vec<Vec<i32>> {
+    fn backtrack(
+        candidates: &[i32],
+        start: usize,
+        path: &mut Vec<i32>,
+        remaining: i32,
+        result: &mut Vec<Vec<i32>>,
+    ) {
+        if remaining == 0 {
+            result.push(path.clone());
+            return;
+        }
+        for i in start..candidates.len() {
+            if candidates[i] > remaining {
+                break; // prune: sorted, so all further candidates are too large
+            }
+            path.push(candidates[i]);
+            backtrack(candidates, i, path, remaining - candidates[i], result); // i, not i+1: reuse allowed
+            path.pop();
+        }
+    }
+
+    candidates.sort(); // sort for pruning
+    let mut result = Vec::new();
+    backtrack(&candidates, 0, &mut Vec::new(), target, &mut result);
+    result
+}
+#+end_src
+
+- *Pitfall*: =backtrack(i, ...)= allows reuse of the same element. =backtrack(i + 1, ...)= would move to the next element (no reuse). Getting this wrong is the most common backtracking bug.
+
+*** Hard: N-Queens
+:PROPERTIES:
+:CUSTOM_ID: hard-n-queens
+:END:
+- *Problem*: place \(n\) queens on an \(n \times n\) board such that no two attack each other.
+
+*Python*
+
+#+begin_src python
+def solve_n_queens(n):
+    result = []
+    cols = set()
+    pos_diag = set()  # (row + col) is constant on / diagonals
+    neg_diag = set()  # (row - col) is constant on \ diagonals
+
+    board = [['.' ] * n for _ in range(n)]
+
+    def backtrack(row):
+        if row == n:
+            result.append([''.join(r) for r in board])
+            return
+
+        for col in range(n):
+            if col in cols or (row + col) in pos_diag or (row - col) in neg_diag:
+                continue
+
+            cols.add(col)
+            pos_diag.add(row + col)
+            neg_diag.add(row - col)
+            board[row][col] = 'Q'
+
+            backtrack(row + 1)
+
+            cols.remove(col)
+            pos_diag.remove(row + col)
+            neg_diag.remove(row - col)
+            board[row][col] = '.'
+
+    backtrack(0)
+    return result
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+use std::collections::HashSet;
+
+pub fn solve_n_queens(n: usize) -> Vec<Vec<String>> {
+    fn backtrack(
+        n: usize,
+        row: usize,
+        cols: &mut HashSet<usize>,
+        pos_diag: &mut HashSet<usize>,
+        neg_diag: &mut HashSet<isize>,
+        board: &mut [Vec<char>],
+        result: &mut Vec<Vec<String>>,
+    ) {
+        if row == n {
+            result.push(board.iter().map(|r| r.iter().collect()).collect());
+            return;
+        }
+
+        for col in 0..n {
+            let pos = row + col;                  // constant on / diagonals
+            let neg = row as isize - col as isize; // constant on \ diagonals
+            if cols.contains(&col) || pos_diag.contains(&pos) || neg_diag.contains(&neg) {
+                continue;
+            }
+
+            cols.insert(col);
+            pos_diag.insert(pos);
+            neg_diag.insert(neg);
+            board[row][col] = 'Q';
+
+            backtrack(n, row + 1, cols, pos_diag, neg_diag, board, result);
+
+            cols.remove(&col);
+            pos_diag.remove(&pos);
+            neg_diag.remove(&neg);
+            board[row][col] = '.';
+        }
+    }
+
+    let mut result = Vec::new();
+    let mut cols = HashSet::new();
+    let mut pos_diag = HashSet::new();
+    let mut neg_diag = HashSet::new();
+    let mut board = vec![vec!['.'; n]; n];
+
+    backtrack(
+        n,
+        0,
+        &mut cols,
+        &mut pos_diag,
+        &mut neg_diag,
+        &mut board,
+        &mut result,
+    );
+    result
+}
+#+end_src
+
+- *Key insight*: the diagonal encoding. For =/= diagonals, =row + col= is constant. For =\= diagonals, =row - col= is constant. Using sets for column and diagonal tracking makes the validity check \(O(1)\).
+
+--------------
+
+** Probabilistic Data Structures at Scale
+:PROPERTIES:
+:CUSTOM_ID: probabilistic-data-structures-at-scale
+:END:
+- Exact hash sets (file 1) work beautifully until your dataset reaches billions of URLs, telemetry events, or web documents in an LLM pretraining corpus. Storing 10 billion 64-byte keys in an exact hash table demands over 640 GB of RAM before even counting pointer overhead. *Probabilistic data structures* trade a tiny, mathematically bounded chance of error for orders-of-magnitude reductions in memory, turning classic hashing into a tool for internet-scale deduplication and streaming analytics.
+
+- *Bloom filters* (introduced briefly in file 1) answer set-membership queries using a compact array of \(m\) bits (initially all 0) and \(k\) independent hash functions. To insert an item \(x\), compute \(h_1(x), \ldots, h_k(x) \bmod m\) and set those \(k\) bit positions to 1. To test membership, check those same \(k\) positions. If any bit is 0, the item is *definitely absent* (zero false negatives). If all \(k\) bits are 1, the item is *probably present*, with an approximate false-positive rate of
+
+\[p_{\text{fp}} \approx \left(1 - e^{-kn/m}\right)^k\]
+
+- where \(n\) is the number of inserted items. Choosing the optimal \(k = \frac{m}{n}\ln 2\) uses roughly 10 bits per element for a 1% false-positive rate (independent of how large the original keys are). Standard Bloom filters do not support deletion because clearing a bit could corrupt another colliding key (a *counting Bloom filter* or *cuckoo filter* lifts that restriction at modest extra memory cost). In production, LSM-tree storage engines (such as RocksDB and LevelDB) check per-file Bloom filters before touching disk, skipping needless SSD reads for absent keys, while web crawlers and LLM dataset pipelines use Bloom filters to discard duplicate pages on the fly.
+
+- *HyperLogLog* (Flajolet et al., 2007) solves the *distinct-count (cardinality estimation)* problem across massive data streams in just a few kilobytes of memory. Hash every incoming item into a uniform random bitstring and count its leading zeros. Seeing a hash starting with \(k\) leading zeros has probability \(2^{-k}\), which hints that roughly \(2^k\) distinct elements have passed through. Because a single lucky hash creates huge variance, HyperLogLog splits the stream into \(m = 2^b\) independent buckets (registers) using the first \(b\) bits of each hash, records the maximum leading-zero run seen in each register, and combines all \(m\) registers using a *harmonic mean* to suppress extreme outliers. The resulting relative standard error is approximately \(1.04 / \sqrt{m}\). With \(m = 2^{14} = 16{,}384\) registers (around 12 KB of RAM), HyperLogLog estimates billion-scale unique counts (such as unique users, distinct search queries, or unique n-grams in a training dump) within roughly 0.8% accuracy, and two HyperLogLog sketches merge effortlessly by taking the element-wise maximum across registers for distributed counting.
+
+--------------
+
+** Common Pitfalls Summary
+:PROPERTIES:
+:CUSTOM_ID: common-pitfalls-summary
+:END:
+| Pitfall                                  | Example                                                  | Fix                                                    |
+|------------------------------------------+----------------------------------------------------------+--------------------------------------------------------|
+| =lo <= hi= vs =lo < hi= in binary search | Off-by-one in bounds                                     | Choose based on whether =hi= is inclusive or exclusive |
+| Left-to-right 1D knapsack                | Items used multiple times                                | Iterate right-to-left for 0/1 knapsack                 |
+| Not copying path in backtracking         | =result.append(path)= --- all entries point to same list | =result.append(path[:])= or =path.copy()=              |
+| =backtrack(i)= vs =backtrack(i+1)=       | Reuse vs no-reuse of elements                            | Match the problem statement                            |
+| Missing =break= in sorted backtracking   | Exploring candidates that are too large                  | Sort + break when candidate exceeds remaining          |
+| DP initialisation                        | =dp[0]= wrong → all subsequent values wrong              | Carefully define the base case                         |
+| Greedy without proof                     | Greedy does not always work                              | Verify greedy choice property                          |
+| Unstable sort for multi-key              | Relative order of equal elements lost                    | Use stable sort (merge sort, Python's =sorted=)        |
+
+--------------
+
+** Take-Home Problems (NeetCode)
+:PROPERTIES:
+:CUSTOM_ID: take-home-problems-neetcode
+:END:
+*** Binary Search
+:PROPERTIES:
+:CUSTOM_ID: binary-search
+:END:
+- [[https://neetcode.io/problems/binary-search][Binary Search]] --- standard template
+- [[https://neetcode.io/problems/search-2d-matrix][Search a 2D Matrix]] --- binary search on flattened matrix
+- [[https://neetcode.io/problems/eating-bananas][Koko Eating Bananas]] --- binary search on answer
+- [[https://neetcode.io/problems/find-target-in-rotated-sorted-array][Search in Rotated Sorted Array]] --- identify sorted half
+- [[https://neetcode.io/problems/find-minimum-in-rotated-sorted-array][Find Minimum in Rotated Sorted Array]] --- binary search for inflection
+- [[https://neetcode.io/problems/median-of-two-sorted-arrays][Median of Two Sorted Arrays]] --- partition-based binary search
+
+*** Greedy
+:PROPERTIES:
+:CUSTOM_ID: greedy
+:END:
+- [[https://neetcode.io/problems/jump-game][Jump Game]] --- track max reach
+- [[https://neetcode.io/problems/jump-game-ii][Jump Game II]] --- BFS-style level tracking
+- [[https://neetcode.io/problems/merge-intervals][Merge Intervals]] --- sort + merge
+- [[https://neetcode.io/problems/insert-new-interval][Insert Interval]] --- find overlap region
+- [[https://neetcode.io/problems/non-overlapping-intervals][Non-overlapping Intervals]] --- sort by end time
+
+*** Dynamic Programming
+:PROPERTIES:
+:CUSTOM_ID: dynamic-programming
+:END:
+- [[https://neetcode.io/problems/climbing-stairs][Climbing Stairs]] --- Fibonacci DP
+- [[https://neetcode.io/problems/house-robber][House Robber]] --- take-or-skip DP
+- [[https://neetcode.io/problems/house-robber-ii][House Robber II]] --- circular: run twice
+- [[https://neetcode.io/problems/coin-change][Coin Change]] --- unbounded knapsack
+- [[https://neetcode.io/problems/longest-common-subsequence][Longest Common Subsequence]] --- 2D DP on two strings
+- [[https://neetcode.io/problems/word-break][Word Break]] --- DP with set lookup
+- [[https://neetcode.io/problems/longest-increasing-subsequence][Longest Increasing Subsequence]] --- \(O(n^2)\) DP or \(O(n \log n)\) with binary search
+- [[https://neetcode.io/problems/edit-distance][Edit Distance]] --- classic 2D DP
+- [[https://neetcode.io/problems/partition-equal-subset-sum][Partition Equal Subset Sum]] --- 0/1 knapsack variant
+
+*** Backtracking
+:PROPERTIES:
+:CUSTOM_ID: backtracking
+:END:
+- [[https://neetcode.io/problems/subsets][Subsets]] --- enumerate all subsets
+- [[https://neetcode.io/problems/combination-target-sum][Combination Sum]] --- backtrack with reuse
+- [[https://neetcode.io/problems/permutations][Permutations]] --- backtrack with used set
+- [[https://neetcode.io/problems/subsets-ii][Subsets II]] --- skip duplicates
+- [[https://neetcode.io/problems/search-for-word][Word Search]] --- grid backtracking
+- [[https://neetcode.io/problems/palindrome-partitioning][Palindrome Partitioning]] --- backtrack + palindrome check
+- [[https://neetcode.io/problems/n-queens][N-Queens]] --- constraint propagation

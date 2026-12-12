@@ -1,0 +1,977 @@
+* ARM and NEON
+:PROPERTIES:
+:CUSTOM_ID: arm-and-neon
+:END:
+/ARM processors power every smartphone, most tablets, Apple's laptops, and an increasing share of data centre servers. Building on the CPU architecture and instruction sets from file 2, this file covers the ARM architecture, NEON SIMD programming with C++ intrinsics, I8MM, SME and SME2 matrix extensions, SVE and SVE2 scalable vectors, Apple Silicon specifics, and practical vectorised kernel examples./
+
+- If you own an iPhone, a MacBook, or use AWS Graviton instances, you are running ARM. In files 2 through 5 we saw how CPUs, operating systems, threads, and compilers work together. Now we look at how modern processors exploit *data-level parallelism* inside every core through SIMD vector and matrix instructions, starting with ARM because its power efficiency makes it dominant in mobile and embedded computing and increasingly competitive in cloud servers and ML inference.
+
+- For a real-world example of ARM SIMD kernels in production, see *Cactus*, a low-latency AI engine for mobile devices and wearables at [[https://github.com/cactus-compute/cactus][github.com/cactus-compute/cactus]]. Cactus implements custom ARM NEON and NPU-accelerated kernels for attention, KV-cache quantisation, and chunked prefill, achieving rapid inference on ARM CPUs with roughly 10x lower RAM than general-purpose engines. Its three-layer architecture (Engine, Graph, and Kernels) illustrates concretely how the SIMD concepts in this file power production ML infrastructure.
+
+** ARM Architecture Basics
+:PROPERTIES:
+:CUSTOM_ID: arm-architecture-basics
+:END:
+- ARM is a *RISC* (Reduced Instruction Set Computer) architecture (file 2). Its core design choices make pipelining and vector execution clean and energy-efficient.
+
+  - *Load-store architecture*: arithmetic instructions operate only on registers, never directly on memory. To add two numbers from memory, you must: (1) load them into registers, (2) add the registers, (3) store the result back to memory. This is simpler than x86 (which can add a register and a memory location in one instruction) but enables cleaner pipelining.
+
+  - *Fixed-width instructions*: every ARMv8 (AArch64) instruction is exactly 32 bits. This makes decoding fast and predictable (unlike x86's variable-length instructions that can be 1-15 bytes).
+
+  - *32 general-purpose registers* (x0-x30, each 64-bit) plus the stack pointer (sp) and zero register (xzr). Compare to x86's 16 general-purpose registers. More registers = fewer memory accesses = faster code.
+
+  - *32 SIMD/floating-point registers* (v0-v31, each 128-bit) for NEON and floating-point operations.
+
+*C++*
+
+#+begin_src cpp
+// ARM assembly (just to see the flavour -- you will use intrinsics, not assembly)
+// Add two registers
+add x0, x1, x2    // x0 = x1 + x2
+
+// Load from memory
+ldr x0, [x1]      // x0 = *x1 (load 64 bits from address in x1)
+
+// NEON: add four floats
+fadd v0.4s, v1.4s, v2.4s  // v0 = v1 + v2 (four 32-bit floats)
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+// ARM inline assembly (just to see the flavour -- you will use std::arch::aarch64 intrinsics)
+use std::arch::{aarch64::float32x4_t, asm};
+
+// Add two registers: x0 = x1 + x2
+pub unsafe fn add_regs(a: u64, b: u64) -> u64 {
+    let out: u64;
+    unsafe { asm!("add {0}, {1}, {2}", out(reg) out, in(reg) a, in(reg) b, options(pure, nomem, nostack)) };
+    out
+}
+
+// Load from memory: x0 = *x1 (load 64 bits from address in x1)
+pub unsafe fn load_u64(ptr: *const u64) -> u64 {
+    let out: u64;
+    unsafe { asm!("ldr {0}, [{1}]", out(reg) out, in(reg) ptr, options(readonly, nostack)) };
+    out
+}
+
+// NEON: add four floats: v0 = v1 + v2 (four 32-bit floats)
+pub unsafe fn neon_fadd(a: float32x4_t, b: float32x4_t) -> float32x4_t {
+    let out: float32x4_t;
+    unsafe {
+        asm!(
+            "fadd {0:v}.4s, {1:v}.4s, {2:v}.4s",
+            out(vreg) out, in(vreg) a, in(vreg) b,
+            options(pure, nomem, nostack),
+        );
+    }
+    out
+}
+#+end_src
+
+- You will not write assembly. You will use *intrinsics*: C/C++ functions that map 1:1 to specific instructions. The compiler handles register allocation, scheduling, and other low-level details.
+
+** NEON: 128-bit SIMD
+:PROPERTIES:
+:CUSTOM_ID: neon-128-bit-simd
+:END:
+- *NEON* is ARM's SIMD extension. Each NEON register is 128 bits wide and can hold:
+
+| Data type | Elements per register | Notation      |
+|-----------+-----------------------+---------------|
+| float32   | 4                     | =float32x4_t= |
+| float16   | 8                     | =float16x8_t= |
+| int32     | 4                     | =int32x4_t=   |
+| int16     | 8                     | =int16x8_t=   |
+| int8      | 16                    | =int8x16_t=   |
+
+- 128 bits is narrower than x86's AVX (256-bit) or AVX-512 (512-bit). But ARM compensates with excellent power efficiency and wide availability.
+
+*** NEON Intrinsics: The Basics
+:PROPERTIES:
+:CUSTOM_ID: neon-intrinsics-the-basics
+:END:
+- NEON intrinsics follow a naming convention: =v[operation][qualifier]_[type]=
+
+*C++*
+
+#+begin_src cpp
+#include <arm_neon.h>
+
+// Load 4 floats from memory into a NEON register
+float32x4_t a = vld1q_f32(ptr);        // vld1q = vector load 1, q = 128-bit (quad)
+
+// Store 4 floats from a NEON register to memory
+vst1q_f32(out_ptr, a);                   // vst1q = vector store 1, q = 128-bit
+
+// Arithmetic
+float32x4_t c = vaddq_f32(a, b);        // c = a + b (4 floats)
+float32x4_t d = vmulq_f32(a, b);        // d = a * b (4 floats)
+float32x4_t e = vfmaq_f32(c, a, b);     // e = c + a * b (fused multiply-add, 4 floats)
+
+// Comparison (returns a mask: all 1s if true, all 0s if false)
+uint32x4_t mask = vcgtq_f32(a, b);      // mask[i] = (a[i] > b[i]) ? 0xFFFFFFFF : 0
+
+// Select elements based on mask (like numpy.where)
+float32x4_t result = vbslq_f32(mask, a, b);  // result[i] = mask[i] ? a[i] : b[i]
+
+// Reduce: sum all 4 elements to a scalar
+float total = vaddvq_f32(a);             // total = a[0] + a[1] + a[2] + a[3]
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+use std::arch::aarch64::*;
+
+#[target_feature(enable = "neon")]
+pub unsafe fn neon_basics(ptr: *const f32, b_ptr: *const f32, out_ptr: *mut f32) -> f32 {
+    // Load 4 floats from memory into NEON registers
+    let a: float32x4_t = unsafe { vld1q_f32(ptr) };    // vld1q = vector load 1, q = 128-bit (quad)
+    let b: float32x4_t = unsafe { vld1q_f32(b_ptr) };
+
+    // Store 4 floats from a NEON register to memory
+    unsafe { vst1q_f32(out_ptr, a) };                  // vst1q = vector store 1, q = 128-bit
+
+    // Arithmetic
+    let c: float32x4_t = vaddq_f32(a, b);              // c = a + b (4 floats)
+    let _d: float32x4_t = vmulq_f32(a, b);             // d = a * b (4 floats)
+    let _e: float32x4_t = vfmaq_f32(c, a, b);          // e = c + a * b (fused multiply-add, 4 floats)
+
+    // Comparison (returns a mask: all 1s if true, all 0s if false)
+    let mask: uint32x4_t = vcgtq_f32(a, b);            // mask[i] = (a[i] > b[i]) ? 0xFFFFFFFF : 0
+
+    // Select elements based on mask (like numpy.where)
+    let _result: float32x4_t = vbslq_f32(mask, a, b);  // result[i] = mask[i] ? a[i] : b[i]
+
+    // Reduce: sum all 4 elements to a scalar
+    vaddvq_f32(a)                                      // total = a[0] + a[1] + a[2] + a[3]
+}
+#+end_src
+
+- *=vfmaq_f32=* (fused multiply-add) is the most important SIMD instruction for ML. It computes \(c = c + a \times b\) in one instruction with a single rounding step (more accurate than separate multiply then add). Dot products, matrix multiplications, and convolutions are built from FMA.
+
+*** Practical Example: Vectorised Dot Product
+:PROPERTIES:
+:CUSTOM_ID: practical-example-vectorised-dot-product
+:END:
+- The dot product is the inner loop of matrix multiplication. Let's write it in scalar C++ and then vectorise it with NEON.
+
+*C++*
+
+#+begin_src cpp
+#include <arm_neon.h>
+
+// Scalar dot product
+float dot_scalar(const float* a, const float* b, int n) {
+    float sum = 0.0f;
+    for (int i = 0; i < n; i++) {
+        sum += a[i] * b[i];
+    }
+    return sum;
+}
+
+// NEON-vectorised dot product
+float dot_neon(const float* a, const float* b, int n) {
+    float32x4_t sum_vec = vdupq_n_f32(0.0f);  // initialise 4 accumulators to 0
+
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        float32x4_t va = vld1q_f32(a + i);     // load 4 elements from a
+        float32x4_t vb = vld1q_f32(b + i);     // load 4 elements from b
+        sum_vec = vfmaq_f32(sum_vec, va, vb);   // sum_vec += va * vb
+    }
+
+    // Reduce the 4 accumulators to a single scalar
+    float sum = vaddvq_f32(sum_vec);
+
+    // Handle remaining elements (if n is not a multiple of 4)
+    for (; i < n; i++) {
+        sum += a[i] * b[i];
+    }
+
+    return sum;
+}
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+use std::arch::aarch64::*;
+
+// Scalar dot product
+pub fn dot_scalar(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum()
+}
+
+// NEON-vectorised dot product
+#[target_feature(enable = "neon")]
+pub fn dot_neon(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
+    let mut sum_vec = vdupq_n_f32(0.0); // initialise 4 accumulators to 0
+
+    let mut i = 0;
+    while i + 4 <= n {
+        let (va, vb) = unsafe {
+            (vld1q_f32(a.as_ptr().add(i)), vld1q_f32(b.as_ptr().add(i)))
+        };
+        sum_vec = vfmaq_f32(sum_vec, va, vb); // sum_vec += va * vb
+        i += 4;
+    }
+
+    // Reduce the 4 accumulators to a single scalar
+    let mut sum = vaddvq_f32(sum_vec);
+
+    // Handle remaining elements (if n is not a multiple of 4)
+    while i < n {
+        sum += a[i] * b[i];
+        i += 1;
+    }
+
+    sum
+}
+#+end_src
+
+- *Key C++ concepts*:
+
+  - =const float*=: a pointer to read-only float data. =const= promises we won't modify the data through this pointer.
+  - =a + i=: pointer arithmetic. =a + i= points to the \(i\)-th element of the array (same as =&a[i]=).
+  - The "cleanup loop" at the end handles the case where \(n\) is not a multiple of 4. This is a universal pattern in SIMD code: process the bulk in vectorised chunks, then handle the remainder in scalar code.
+
+- *Why 4 accumulators in =sum_vec=*: instead of a single scalar accumulator, we use 4 independent accumulators (one per SIMD lane). This avoids a data dependency: each iteration's FMA depends on =sum_vec=, but with 4 independent lanes, the CPU can pipeline the FMAs. At the end, we reduce the 4 partial sums to one.
+
+*** Practical Example: Vectorised ReLU
+:PROPERTIES:
+:CUSTOM_ID: practical-example-vectorised-relu
+:END:
+*C++*
+
+#+begin_src cpp
+#include <arm_neon.h>
+
+void relu_neon(const float* input, float* output, int n) {
+    float32x4_t zero = vdupq_n_f32(0.0f);
+
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        float32x4_t x = vld1q_f32(input + i);
+        float32x4_t result = vmaxq_f32(x, zero);  // max(x, 0) = ReLU
+        vst1q_f32(output + i, result);
+    }
+
+    // Scalar cleanup
+    for (; i < n; i++) {
+        output[i] = input[i] > 0 ? input[i] : 0;
+    }
+}
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+use std::arch::aarch64::*;
+
+#[target_feature(enable = "neon")]
+pub fn relu_neon(input: &[f32], output: &mut [f32]) {
+    let n = input.len().min(output.len());
+    let zero = vdupq_n_f32(0.0);
+
+    let mut i = 0;
+    while i + 4 <= n {
+        unsafe {
+            let x = vld1q_f32(input.as_ptr().add(i));
+            let result = vmaxq_f32(x, zero); // max(x, 0) = ReLU
+            vst1q_f32(output.as_mut_ptr().add(i), result);
+        }
+        i += 4;
+    }
+
+    // Scalar cleanup
+    while i < n {
+        output[i] = input[i].max(0.0);
+        i += 1;
+    }
+}
+#+end_src
+
+- =vmaxq_f32= computes the element-wise maximum of two vectors. Since one vector is all zeros, this is exactly ReLU. No branching, no comparisons --- just a single instruction.
+
+** I8MM: Integer Matrix Multiply
+:PROPERTIES:
+:CUSTOM_ID: i8mm-integer-matrix-multiply
+:END:
+- *I8MM* (Int8 Matrix Multiply) is an ARMv8.6 extension that adds dedicated instructions for INT8 matrix multiplication with INT32 accumulation --- exactly what quantised ML inference needs.
+
+- The key instruction is *=SMMLA=* (Signed Matrix Multiply-Accumulate): it takes two 8×2 blocks of INT8 values and accumulates the result into a 2×2 block of INT32:
+
+*C++*
+
+#+begin_src cpp
+#include <arm_neon.h>
+
+// I8MM: multiply two 8-element INT8 vectors, accumulate into 4 INT32 results
+// This computes a 2x2 tile of the output matrix from 2x8 x 8x2 input tiles
+void matmul_i8mm_tile(const int8_t* A, const int8_t* B, int32_t* C) {
+    // Load 8 bytes from A (2 rows of 4 elements, packed)
+    int8x16_t va = vld1q_s8(A);   // 16 bytes = 2 rows × 8 elements
+    int8x16_t vb = vld1q_s8(B);   // 16 bytes = 2 rows × 8 elements
+
+    // Load existing accumulator (2x2 = 4 int32 values)
+    int32x4_t acc = vld1q_s32(C);
+
+    // I8MM instruction: acc += A_tile × B_tile^T
+    // Computes 2×2 output from 2×8 × 8×2 inputs
+    acc = vmmlaq_s32(acc, va, vb);  // THE I8MM instruction
+
+    vst1q_s32(C, acc);
+}
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+use std::arch::{aarch64::*, asm};
+
+// I8MM: multiply two 2x8 / 8x2 INT8 tiles, accumulate into 4 INT32 results.
+// Nightly Rust also provides `vmmlaq_s32` under `#![feature(stdarch_neon_i8mm)]`;
+// on stable Rust, emit the exact `smmla` instruction via inline assembly.
+#[target_feature(enable = "neon,i8mm")]
+pub unsafe fn matmul_i8mm_tile(a: *const i8, b: *const i8, c: *mut i32) {
+    unsafe {
+        let va: int8x16_t = vld1q_s8(a);  // 16 bytes = 2 rows × 8 elements
+        let vb: int8x16_t = vld1q_s8(b);  // 16 bytes = 2 rows × 8 elements
+
+        // Load existing accumulator (2x2 = 4 int32 values)
+        let mut acc: int32x4_t = vld1q_s32(c);
+
+        // I8MM instruction: acc += A_tile × B_tile^T
+        asm!(
+            "smmla {acc:v}.4s, {va:v}.16b, {vb:v}.16b",
+            acc = inout(vreg) acc,
+            va = in(vreg) va,
+            vb = in(vreg) vb,
+            options(pure, nomem, nostack),
+        );
+
+        vst1q_s32(c, acc);
+    }
+}
+#+end_src
+
+- *Why I8MM matters*: without I8MM, INT8 matmul on NEON requires widening multiplies (=vmull=) followed by pairwise adds --- multiple instructions per output element. With I8MM, the hardware does an 8-element dot product (2×8 × 8×2 = 2×2) in a single instruction. For INT8 inference workloads, this is 4-8x faster than plain NEON.
+
+- *Availability*: Apple M1+ (all Apple Silicon), ARM Cortex-A510/A710/X2+ (ARMv9), AWS Graviton3+. Check with =#ifdef __ARM_FEATURE_MATMUL_INT8=.
+
+- For ML inference, INT8 quantised models (chapter 20) running on ARM servers (such as AWS Graviton) or Apple Silicon benefit enormously from I8MM. Frameworks like ONNX Runtime and llama.cpp detect I8MM at runtime and dispatch optimised kernels automatically.
+
+** SME and SME2 (Scalable Matrix Extension)
+:PROPERTIES:
+:CUSTOM_ID: sme-and-sme2-scalable-matrix-extension
+:END:
+- *SME* (Scalable Matrix Extension, introduced in Armv9.2-A) is ARM's answer to Intel AMX and NVIDIA Tensor Cores, adding dedicated hardware for matrix operations directly to the CPU. *SME2* (introduced in Armv9.3-A) significantly broadens the extension for modern AI inference, LLM token generation, and signal processing.
+
+- SME introduces *ZA tile registers*, which are 2D matrices stored in hardware with dimensions up to \(\text{SVL} \times \text{SVL}\) bytes (where SVL is the streaming vector length, commonly 512 bits per dimension). Unlike NEON (1D fixed vectors) or SVE (1D scalable vectors), SME operates natively on *2D matrix tiles*.
+
+- The programming model runs in two modes. *Normal mode* executes standard ARM, NEON, and SVE instructions as usual. *Streaming SVE mode*, entered via =smstart= and exited via =smstop=, activates SME instructions and may expose a wider streaming vector length tailored for sustained throughput.
+
+*C++*
+
+#+begin_src cpp
+#include <arm_sme.h>
+
+// SME2: outer product accumulation for matrix multiply
+// Accumulates A_col × B_row into the ZA tile register
+void sme2_matmul_outer(const float* A_col, const float* B_row, int K) {
+    // Enter streaming mode
+    // smstart;  // (done via compiler intrinsic or inline asm)
+
+    // Zero the ZA tile accumulator
+    svzero_za();
+
+    for (int k = 0; k < K; k++) {
+        // Load a column of A and a row of B into SVE registers
+        svfloat32_t a = svld1_f32(svptrue_b32(), &A_col[k * SVL]);
+        svfloat32_t b = svld1_f32(svptrue_b32(), &B_row[k * SVL]);
+
+        // Outer product: ZA += a × b^T
+        // This accumulates an SVL×SVL tile in one instruction
+        svmopa_za32_f32_m(0, svptrue_b32(), svptrue_b32(), a, b);
+    }
+
+    // Store the ZA tile to memory
+    // svst1_za(...);
+
+    // Exit streaming mode
+    // smstop;
+}
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+// SME2 intrinsics are not yet stabilised in std::arch::aarch64; emit the exact
+// Armv9 streaming SVE / SME outer-product instructions via core::arch::asm!
+// (Requires `-C target-feature=+sme` on Apple M4 / Armv9.2+ targets.)
+use core::arch::asm;
+
+// Accumulates A_col × B_row into the ZA0 tile register (svl = streaming vector length in f32s)
+pub unsafe fn sme2_matmul_outer(a_col: *const f32, b_row: *const f32, k_steps: usize, svl: usize) {
+    unsafe {
+        // Enter streaming mode, zero ZA tile accumulator, and set all-true 32-bit predicate
+        asm!(
+            "smstart",
+            "zero {{za}}",
+            "ptrue p0.s",
+            options(nomem, nostack),
+        );
+
+        for k in 0..k_steps {
+            let a_ptr = a_col.add(k * svl);
+            let b_ptr = b_row.add(k * svl);
+            // Load a column of A and a row of B into SVE registers,
+            // then accumulate outer product: ZA0 += z0 × z1^T
+            asm!(
+                "ld1w {{z0.s}}, p0/z, [{a}]",
+                "ld1w {{z1.s}}, p0/z, [{b}]",
+                "fmopa za0.s, p0/m, p0/m, z0.s, z1.s",
+                a = in(reg) a_ptr,
+                b = in(reg) b_ptr,
+                options(readonly, nostack),
+            );
+        }
+
+        // Store the ZA0 tile rows to memory (`st1w {za0h.s[...]}...`), then exit streaming mode
+        asm!("smstop", options(nomem, nostack));
+    }
+}
+#+end_src
+
+- *Key concepts*:
+
+  - *=svmopa=* (outer product accumulate): the core SME instruction. It computes a full outer product of two vectors and accumulates into the ZA tile. For SVL=512 bits (16 floats), this is a 16×16 outer product --- 256 FMA operations in one instruction.
+  - *ZA tile*: persistent across instructions within streaming mode. You accumulate multiple outer products (one per K iteration) into the same tile, building up a full matrix multiply tile.
+  - *Streaming mode*: SME instructions only work in streaming mode. The overhead of entering/exiting streaming mode means SME is best for sustained matrix computation, not short bursts.
+
+- *SME2 additions* push matrix acceleration well beyond basic outer products. *Multi-vector instructions* operate across groups of 2 or 4 SVE vector registers simultaneously (Z multi-vectors), boosting load, store, permute, and multiply-accumulate throughput into the =ZA= array. A dedicated 512-bit *=ZT0= lookup-table register* accelerates fast on-the-fly table lookups and dequantisation for tightly packed 2-bit and 4-bit neural network weights, while *predicate-as-counter* instructions streamline loop control across multiple vector registers with less overhead.
+
+- *Availability and ecosystem* have matured quickly. *Apple M4* (and newer Apple Silicon) natively implements SME and SME2 in streaming mode, and flagship Armv9 mobile cores such as the *Arm C1* series bring SME2 to smartphones and laptops (whereas server cores like Arm Neoverse V2 in AWS Graviton4 rely on *SVE2* rather than SME). On the software side, Arm's *KleidiAI* micro-kernel library integrates directly into *llama.cpp*, *ONNX Runtime*, *PyTorch ExecuTorch*, and *LiteRT (XNNPACK)*, automatically unlocking SME2 acceleration for on-device LLMs and vision models without manual assembly.
+
+- *The progression* runs from NEON (128-bit fixed vectors) to I8MM (INT8 matrix tiles), SVE and SVE2 (scalable 1D vectors), and SME and SME2 (scalable 2D matrix tiles with multi-vector and lookup-table acceleration). Each generation moves closer to native matrix arithmetic in CPU hardware.
+
+** SVE and SVE2: Scalable Vector Extensions
+:PROPERTIES:
+:CUSTOM_ID: sve-and-sve2-scalable-vector-extensions
+:END:
+- NEON has a fixed 128-bit width. *SVE* (Scalable Vector Extension) introduces *vector-length agnostic (VLA)* programming: you write code once, and it runs on hardware with any vector width (128 to 2048 bits). The hardware determines the width at runtime.
+
+*C++*
+
+#+begin_src cpp
+#include <arm_sve.h>
+
+void add_sve(const float* a, const float* b, float* c, int n) {
+    int i = 0;
+    svbool_t pred = svwhilelt_b32(i, n);  // predicate: which lanes are active
+
+    while (svptest_any(svptrue_b32(), pred)) {
+        svfloat32_t va = svld1(pred, a + i);
+        svfloat32_t vb = svld1(pred, b + i);
+        svst1(pred, c + i, svadd_x(pred, va, vb));
+
+        i += svcntw();  // advance by the hardware vector width (in 32-bit elements)
+        pred = svwhilelt_b32(i, n);
+    }
+}
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+// SVE intrinsics are not yet stabilised in std::arch::aarch64; emit vector-length-agnostic
+// SVE instructions directly via core::arch::asm! (requires `-C target-feature=+sve`).
+use core::arch::asm;
+
+pub unsafe fn add_sve(a: *const f32, b: *const f32, c: *mut f32, n: usize) {
+    unsafe {
+        asm!(
+            "whilelt p0.s, {i}, {n}",
+            "b.none 2f",
+            "1:",
+            "ld1w {{z0.s}}, p0/z, [{a}, {i}, lsl #2]",
+            "ld1w {{z1.s}}, p0/z, [{b}, {i}, lsl #2]",
+            "fadd z0.s, p0/m, z0.s, z1.s",
+            "st1w {{z0.s}}, p0, [{c}, {i}, lsl #2]",
+            "incw {i}",                      // advance by hardware vector width (in 32-bit elements)
+            "whilelt p0.s, {i}, {n}",
+            "b.first 1b",
+            "2:",
+            i = inout(reg) 0usize => _,
+            n = in(reg) n,
+            a = in(reg) a,
+            b = in(reg) b,
+            c = in(reg) c,
+            options(nostack),
+        );
+    }
+}
+#+end_src
+
+- *Predicate registers* (=svbool_t=) replace the scalar cleanup loop. Each lane has a predicate bit: active lanes participate, inactive lanes are masked off. The =svwhilelt_b32(i, n)= instruction creates a predicate where lanes corresponding to =i, i+1, ..., n-1= are active. This handles the tail automatically.
+
+- *=svcntw()=* returns the number of 32-bit elements per vector register at runtime. On a CPU with 256-bit SVE, this returns 8. On 512-bit SVE, it returns 16. Your code adapts automatically.
+
+- SVE and SVE2 are widely deployed on server silicon such as ARM Neoverse V1 and V2 (powering AWS Graviton3 and Graviton4). Apple Silicon omits general non-streaming SVE, adopting streaming SVE solely as the front end for SME and SME2 starting with M4.
+
+** Apple Silicon Specifics
+:PROPERTIES:
+:CUSTOM_ID: apple-silicon-specifics
+:END:
+- Apple's M-series chips (M1, M2, M3, M4, and beyond) pair ARMv8 and ARMv9 instruction sets with custom Apple microarchitecture.
+
+- *Performance and efficiency cores* split workloads between P-cores for heavy compute and E-cores for background tasks, with the OS scheduler assigning threads to the appropriate core cluster.
+
+- *Apple AMX and ARM SME2* accelerate matrix multiplication directly on the CPU. Earlier M1 through M3 chips relied on undocumented *AMX* (Apple Matrix eXtensions) blocks accessed internally through Apple's Accelerate framework whenever you call BLAS routines such as =np.dot=. Starting with *Apple M4*, Apple added standard *ARM SME and SME2* hardware support, giving open-source compilers and ML runtimes direct, documented access to CPU matrix tiles.
+
+- *Unified memory*: CPU and GPU share the same physical RAM. On other systems, data must be copied from CPU memory to GPU memory (over PCIe, ~32 GB/s). On Apple Silicon, there is no copy --- the GPU reads the same memory the CPU wrote. This eliminates a major bottleneck for ML workloads.
+
+- *Neural Engine*: a 16-core dedicated ML accelerator. Performs ~30 TOPS (trillion operations per second) for INT8 inference. Used by Core ML for on-device inference.
+
+- *For ML on Apple Silicon*: use MLX (Apple's ML framework), which is designed for the unified memory architecture. PyTorch also has MPS (Metal Performance Shaders) backend support, though it is less mature than CUDA.
+
+** Auto-Vectorisation
+:PROPERTIES:
+:CUSTOM_ID: auto-vectorisation
+:END:
+- Writing SIMD intrinsics is tedious. Can the *compiler* vectorise your code automatically?
+
+- Yes, with caveats. Modern compilers (GCC, Clang) can auto-vectorise simple loops:
+
+*C++*
+
+#+begin_src cpp
+// The compiler CAN auto-vectorise this (with -O3 -march=native)
+void add_auto(const float* a, const float* b, float* c, int n) {
+    for (int i = 0; i < n; i++) {
+        c[i] = a[i] + b[i];
+    }
+}
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+// rustc / LLVM CAN auto-vectorise this (with `-C opt-level=3 -C target-cpu=native`)
+pub fn add_auto(a: &[f32], b: &[f32], c: &mut [f32]) {
+    for ((ci, &ai), &bi) in c.iter_mut().zip(a.iter()).zip(b.iter()) {
+        *ci = ai + bi;
+    }
+}
+#+end_src
+
+- *Patterns that help auto-vectorisation*:
+  - Simple loops with known trip count.
+  - No data dependencies between iterations (=c[i]= does not depend on =c[i-1]=).
+  - Contiguous memory access (no scatter/gather).
+  - =const= and =restrict= pointers (tells the compiler arrays do not overlap).
+
+*C++*
+
+#+begin_src cpp
+// restrict tells the compiler: a, b, c point to non-overlapping memory
+void add_restrict(const float* __restrict__ a,
+                  const float* __restrict__ b,
+                  float* __restrict__ c, int n) {
+    for (int i = 0; i < n; i++) {
+        c[i] = a[i] + b[i];
+    }
+}
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+// In Rust, `&mut [f32]` is guaranteed by the borrow checker never to alias `&[f32]`,
+// so rustc emits LLVM `noalias` (the equivalent of C/C++ `__restrict__`) automatically.
+pub fn add_restrict(a: &[f32], b: &[f32], c: &mut [f32]) {
+    let n = a.len().min(b.len()).min(c.len());
+    for i in 0..n {
+        c[i] = a[i] + b[i];
+    }
+}
+#+end_src
+
+- Without =restrict=, the compiler must assume =c= might overlap with =a= or =b= (writing to =c[i]= might change =a[i+1]=), preventing vectorisation.
+
+- *Patterns that prevent auto-vectorisation*:
+
+  - Data dependencies: =a[i] = a[i-1] + b[i]= (each iteration depends on the previous).
+  - Complex control flow: =if= statements inside the loop (unless the compiler can convert to predication).
+  - Function calls inside the loop (unless the function is inlined).
+  - Pointer aliasing (arrays might overlap, without =restrict=).
+
+- *Checking auto-vectorisation*: use compiler flags to see what was vectorised:
+
+#+begin_src sh
+# GCC: show vectorisation decisions
+g++ -O3 -march=native -fopt-info-vec-optimized code.cpp
+
+# Clang: show vectorisation report
+clang++ -O3 -march=native -Rpass=loop-vectorize code.cpp
+#+end_src
+
+- *When to use intrinsics vs auto-vectorisation*: start with clean C++ and compiler optimisations. If the compiler vectorises your loop, great. If performance is still insufficient, inspect the compiler's vectorisation report to understand why, and only then write intrinsics for the critical inner loop. Premature intrinsics make code unreadable without guaranteed benefit.
+
+** Coding Tasks (compile with g++ or clang++ on ARM --- Mac M-series or Linux aarch64)
+:PROPERTIES:
+:CUSTOM_ID: coding-tasks-compile-with-g-or-clang-on-arm--mac-m-series-or-linux-aarch64
+:END:
+1. Write a scalar dot product and a NEON-vectorised dot product. Benchmark both and measure the speedup.
+
+   *C++*
+
+   #+begin_src cpp
+   // task1_neon_dot.cpp
+   // Compile (Mac/ARM Linux): clang++ -O3 -o task1 task1_neon_dot.cpp
+   // Note: NEON is enabled by default on AArch64, no special flags needed
+
+   #include <iostream>
+   #include <chrono>
+   #include <vector>
+   #include <arm_neon.h>
+
+   float dot_scalar(const float* a, const float* b, int n) {
+       float sum = 0.0f;
+       for (int i = 0; i < n; i++) {
+           sum += a[i] * b[i];
+       }
+       return sum;
+   }
+
+   float dot_neon(const float* a, const float* b, int n) {
+       float32x4_t sum_vec = vdupq_n_f32(0.0f);
+       int i = 0;
+       for (; i + 4 <= n; i += 4) {
+           float32x4_t va = vld1q_f32(a + i);
+           float32x4_t vb = vld1q_f32(b + i);
+           sum_vec = vfmaq_f32(sum_vec, va, vb);
+       }
+       float sum = vaddvq_f32(sum_vec);
+       for (; i < n; i++) sum += a[i] * b[i];
+       return sum;
+   }
+
+   int main() {
+       const int N = 10'000'000;
+       std::vector<float> a(N, 1.0f), b(N, 2.0f);
+
+       // Warm up
+       volatile float s1 = dot_scalar(a.data(), b.data(), N);
+       volatile float s2 = dot_neon(a.data(), b.data(), N);
+
+       // Benchmark scalar
+       auto start = std::chrono::high_resolution_clock::now();
+       for (int t = 0; t < 100; t++) {
+           s1 = dot_scalar(a.data(), b.data(), N);
+       }
+       auto end = std::chrono::high_resolution_clock::now();
+       double scalar_ms = std::chrono::duration<double, std::milli>(end - start).count() / 100;
+
+       // Benchmark NEON
+       start = std::chrono::high_resolution_clock::now();
+       for (int t = 0; t < 100; t++) {
+           s2 = dot_neon(a.data(), b.data(), N);
+       }
+       end = std::chrono::high_resolution_clock::now();
+       double neon_ms = std::chrono::duration<double, std::milli>(end - start).count() / 100;
+
+       std::cout << "Scalar: " << scalar_ms << " ms (result: " << s1 << ")\n";
+       std::cout << "NEON:   " << neon_ms << " ms (result: " << s2 << ")\n";
+       std::cout << "Speedup: " << scalar_ms / neon_ms << "x\n";
+       return 0;
+   }
+   #+end_src
+
+   *Rust*
+
+   #+begin_src rust
+   // task1_neon_dot.rs
+   // Compile (Mac/ARM Linux): rustc -O task1_neon_dot.rs -o task1
+   // Note: NEON is enabled by default on AArch64, no special flags needed
+
+   use std::arch::aarch64::*;
+   use std::hint::black_box;
+   use std::time::Instant;
+
+   fn dot_scalar(a: &[f32], b: &[f32]) -> f32 {
+       let n = a.len().min(b.len());
+       let mut sum = 0.0f32;
+       for i in 0..n {
+           sum += a[i] * b[i];
+       }
+       sum
+   }
+
+   #[target_feature(enable = "neon")]
+   fn dot_neon(a: &[f32], b: &[f32]) -> f32 {
+       let n = a.len().min(b.len());
+       let mut sum_vec = vdupq_n_f32(0.0);
+       let mut i = 0;
+       while i + 4 <= n {
+           let (va, vb) = unsafe {
+               (vld1q_f32(a.as_ptr().add(i)), vld1q_f32(b.as_ptr().add(i)))
+           };
+           sum_vec = vfmaq_f32(sum_vec, va, vb);
+           i += 4;
+       }
+       let mut sum = vaddvq_f32(sum_vec);
+       while i < n {
+           sum += a[i] * b[i];
+           i += 1;
+       }
+       sum
+   }
+
+   fn main() {
+       const N: usize = 10_000_000;
+       let a = vec![1.0f32; N];
+       let b = vec![2.0f32; N];
+
+       // Warm up
+       let mut s1 = black_box(dot_scalar(&a, &b));
+       let mut s2 = black_box(unsafe { dot_neon(&a, &b) });
+
+       // Benchmark scalar
+       let start = Instant::now();
+       for _ in 0..100 {
+           s1 = black_box(dot_scalar(black_box(&a), black_box(&b)));
+       }
+       let scalar_ms = start.elapsed().as_secs_f64() * 1e3 / 100.0;
+
+       // Benchmark NEON
+       let start = Instant::now();
+       for _ in 0..100 {
+           s2 = black_box(unsafe { dot_neon(black_box(&a), black_box(&b)) });
+       }
+       let neon_ms = start.elapsed().as_secs_f64() * 1e3 / 100.0;
+
+       println!("Scalar: {scalar_ms:.3} ms (result: {s1})");
+       println!("NEON:   {neon_ms:.3} ms (result: {s2})");
+       println!("Speedup: {:.2}x", scalar_ms / neon_ms);
+   }
+   #+end_src
+
+2. Implement NEON ReLU and softmax-max-finding. Practice the load→compute→store pattern with different operations.
+
+   *C++*
+
+   #+begin_src cpp
+   // task2_neon_ops.cpp
+   // Compile: clang++ -O3 -o task2 task2_neon_ops.cpp
+
+   #include <iostream>
+   #include <vector>
+   #include <cmath>
+   #include <arm_neon.h>
+
+   void relu_neon(const float* in, float* out, int n) {
+       float32x4_t zero = vdupq_n_f32(0.0f);
+       int i = 0;
+       for (; i + 4 <= n; i += 4) {
+           float32x4_t x = vld1q_f32(in + i);
+           vst1q_f32(out + i, vmaxq_f32(x, zero));
+       }
+       for (; i < n; i++) out[i] = in[i] > 0 ? in[i] : 0;
+   }
+
+   float max_neon(const float* data, int n) {
+       float32x4_t max_vec = vdupq_n_f32(-INFINITY);
+       int i = 0;
+       for (; i + 4 <= n; i += 4) {
+           max_vec = vmaxq_f32(max_vec, vld1q_f32(data + i));
+       }
+       float result = vmaxvq_f32(max_vec);
+       for (; i < n; i++) result = result > data[i] ? result : data[i];
+       return result;
+   }
+
+   int main() {
+       std::vector<float> data = {-3, 1, -1, 4, 2, -5, 0, 7, -2, 3};
+       std::vector<float> out(data.size());
+
+       relu_neon(data.data(), out.data(), data.size());
+       std::cout << "ReLU: ";
+       for (float x : out) std::cout << x << " ";
+       std::cout << "\n";
+
+       float mx = max_neon(data.data(), data.size());
+       std::cout << "Max: " << mx << " (expected: 7)\n";
+       return 0;
+   }
+   #+end_src
+
+   *Rust*
+
+   #+begin_src rust
+   // task2_neon_ops.rs
+   // Compile: rustc -O task2_neon_ops.rs -o task2
+
+   use std::arch::aarch64::*;
+
+   #[target_feature(enable = "neon")]
+   fn relu_neon(input: &[f32], output: &mut [f32]) {
+       let n = input.len().min(output.len());
+       let zero = vdupq_n_f32(0.0);
+       let mut i = 0;
+       while i + 4 <= n {
+           unsafe {
+               let x = vld1q_f32(input.as_ptr().add(i));
+               vst1q_f32(output.as_mut_ptr().add(i), vmaxq_f32(x, zero));
+           }
+           i += 4;
+       }
+       while i < n {
+           output[i] = input[i].max(0.0);
+           i += 1;
+       }
+   }
+
+   #[target_feature(enable = "neon")]
+   fn max_neon(data: &[f32]) -> f32 {
+       let n = data.len();
+       let mut max_vec = vdupq_n_f32(f32::NEG_INFINITY);
+       let mut i = 0;
+       while i + 4 <= n {
+           let v = unsafe { vld1q_f32(data.as_ptr().add(i)) };
+           max_vec = vmaxq_f32(max_vec, v);
+           i += 4;
+       }
+       let mut result = vmaxvq_f32(max_vec);
+       while i < n {
+           result = result.max(data[i]);
+           i += 1;
+       }
+       result
+   }
+
+   fn main() {
+       let data = [-3.0f32, 1.0, -1.0, 4.0, 2.0, -5.0, 0.0, 7.0, -2.0, 3.0];
+       let mut out = vec![0.0f32; data.len()];
+
+       unsafe { relu_neon(&data, &mut out) };
+       println!("ReLU: {out:?}");
+
+       let mx = unsafe { max_neon(&data) };
+       println!("Max: {mx} (expected: 7)");
+   }
+   #+end_src
+
+3. Compare auto-vectorised code against hand-written NEON intrinsics. Compile with =-fopt-info-vec= (GCC) or =-Rpass=loop-vectorize= (Clang) to see what the compiler does.
+
+   *C++*
+
+   #+begin_src cpp
+   // task3_auto_vs_manual.cpp
+   // Compile: clang++ -O3 -Rpass=loop-vectorize -o task3 task3_auto_vs_manual.cpp
+   //    (or): g++ -O3 -fopt-info-vec-optimized -o task3 task3_auto_vs_manual.cpp
+
+   #include <iostream>
+   #include <chrono>
+   #include <vector>
+   #include <arm_neon.h>
+
+   // Let the compiler auto-vectorise
+   void add_auto(const float* __restrict__ a, const float* __restrict__ b,
+                 float* __restrict__ c, int n) {
+       for (int i = 0; i < n; i++) {
+           c[i] = a[i] + b[i];
+       }
+   }
+
+   // Hand-written NEON
+   void add_neon(const float* a, const float* b, float* c, int n) {
+       int i = 0;
+       for (; i + 4 <= n; i += 4) {
+           vst1q_f32(c + i, vaddq_f32(vld1q_f32(a + i), vld1q_f32(b + i)));
+       }
+       for (; i < n; i++) c[i] = a[i] + b[i];
+   }
+
+   int main() {
+       const int N = 10'000'000;
+       std::vector<float> a(N, 1.0f), b(N, 2.0f), c(N);
+
+       auto bench = [&](auto fn, const char* name) {
+           fn(a.data(), b.data(), c.data(), N);  // warm up
+           auto start = std::chrono::high_resolution_clock::now();
+           for (int t = 0; t < 100; t++) fn(a.data(), b.data(), c.data(), N);
+           auto end = std::chrono::high_resolution_clock::now();
+           double ms = std::chrono::duration<double, std::milli>(end - start).count() / 100;
+           std::cout << name << ": " << ms << " ms\n";
+       };
+
+       bench(add_auto, "Auto-vectorised");
+       bench(add_neon, "Hand-written NEON");
+       // They should be very close — the compiler auto-vectorises this simple loop well
+       return 0;
+   }
+   #+end_src
+
+   *Rust*
+
+   #+begin_src rust
+   // task3_auto_vs_manual.rs
+   // Compile: rustc -O -C target-cpu=native -C llvm-args=-pass-remarks=loop-vectorize \
+   //          task3_auto_vs_manual.rs -o task3
+
+   use std::arch::aarch64::*;
+   use std::hint::black_box;
+   use std::time::Instant;
+
+   // Let rustc / LLVM auto-vectorise (slices carry non-aliasing `noalias` guarantees)
+   fn add_auto(a: &[f32], b: &[f32], c: &mut [f32]) {
+       for ((ci, &ai), &bi) in c.iter_mut().zip(a.iter()).zip(b.iter()) {
+           *ci = ai + bi;
+       }
+   }
+
+   // Hand-written NEON
+   #[target_feature(enable = "neon")]
+   fn add_neon(a: &[f32], b: &[f32], c: &mut [f32]) {
+       let n = a.len().min(b.len()).min(c.len());
+       let mut i = 0;
+       while i + 4 <= n {
+           unsafe {
+               let va = vld1q_f32(a.as_ptr().add(i));
+               let vb = vld1q_f32(b.as_ptr().add(i));
+               vst1q_f32(c.as_mut_ptr().add(i), vaddq_f32(va, vb));
+           }
+           i += 4;
+       }
+       while i < n {
+           c[i] = a[i] + b[i];
+           i += 1;
+       }
+   }
+
+   fn main() {
+       const N: usize = 10_000_000;
+       let a = vec![1.0f32; N];
+       let b = vec![2.0f32; N];
+       let mut c = vec![0.0f32; N];
+
+       let mut bench = |f: fn(&[f32], &[f32], &mut [f32]), name: &str| {
+           f(&a, &b, &mut c); // warm up
+           let start = Instant::now();
+           for _ in 0..100 {
+               f(black_box(&a), black_box(&b), black_box(&mut c));
+           }
+           let ms = start.elapsed().as_secs_f64() * 1e3 / 100.0;
+           println!("{name}: {ms:.3} ms");
+       };
+
+       bench(add_auto, "Auto-vectorised");
+       bench(|a, b, c| unsafe { add_neon(a, b, c) }, "Hand-written NEON");
+       // They should be very close — LLVM auto-vectorises this simple loop well
+   }
+   #+end_src

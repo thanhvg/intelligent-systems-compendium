@@ -1,0 +1,2024 @@
+* CUDA Tutorials for Vectors and Statistics
+:PROPERTIES:
+:CUSTOM_ID: cuda-tutorials-for-vectors-and-statistics
+:END:
+/Ten progressive, self-contained CUDA C++ tutorials migrated from Henry Ndubuaku's =cuda-tutorials= repository, taking you from your first element-wise vector kernel to multi-stage statistical pipelines and parallel numerical calculus. Each tutorial separates the mathematical intuition, parallelisation strategy, and engineering caveats cleanly from the full runnable source code./
+
+** How to Compile and Run
+:PROPERTIES:
+:CUSTOM_ID: how-to-compile-and-run
+:END:
+*** Running Locally with the CUDA Toolkit
+:PROPERTIES:
+:CUSTOM_ID: running-locally-with-the-cuda-toolkit
+:END:
+- Any machine with an NVIDIA GPU and the CUDA Toolkit installed can compile and run all ten programs straight from the terminal.
+- First check that your GPU driver is active with =nvidia-smi= and that the CUDA compiler is available on your path with =nvcc --version=.
+- Navigate into the companion =cuda= directory and compile a =.cu= source file directly into a native executable.
+
+#+begin_src sh
+nvidia-smi
+cd "chapter 19 - CUDA and GPU programming/cuda"
+nvcc 01.vectorAdd.cu -o vectorAdd && ./vectorAdd
+#+end_src
+
+- For faster kernels and architecture-specific code generation, add =-O3= for compiler optimisation and =-arch=sm_75= (Turing, such as the T4) or your GPU's compute capability (for example =sm_86= on RTX 30-series or =sm_89= on RTX 40-series).
+
+#+begin_src sh
+nvcc -O3 -arch=sm_75 01.vectorAdd.cu -o vectorAdd && ./vectorAdd
+#+end_src
+
+*** Running for Free in Google Colab
+:PROPERTIES:
+:CUSTOM_ID: running-for-free-in-google-colab
+:END:
+- If you do not have an NVIDIA GPU locally, you can run every tutorial for free in Google Colab.
+- Open [[https://colab.research.google.com][colab.research.google.com]], click *Runtime* in the top menu, select *Change runtime type*, and choose *T4 GPU*.
+- Write any tutorial into a =.cu= file using the =%%writefile= cell magic.
+
+*CUDA C++*
+
+#+begin_src cpp
+%%writefile vectorAdd.cu
+// Paste any tutorial from this section here
+#+end_src
+
+*CUDA Rust (cuda-oxide)*
+
+#+begin_src rust
+// src/main.rs — paste any tutorial from this section here
+// Build and run with: cargo oxide run --release
+#+end_src
+
+- In the next cell, compile with =-O3= and run the executable on the attached GPU.
+
+#+begin_src sh
+!nvcc -O3 vectorAdd.cu -o vectorAdd && ./vectorAdd
+#+end_src
+
+** 01. Vector Addition
+:PROPERTIES:
+:CUSTOM_ID: 01-vector-addition
+:END:
+- Vector addition is the "Hello, World" of GPU programming. Given two vectors \(\mathbf{a}\) and \(\mathbf{b}\) of length \(n\), their sum adds corresponding components independently,
+
+\[\mathbf{a} + \mathbf{b} = (a_1 + b_1, \, a_2 + b_2, \, \dots, \, a_n + b_n)\]
+
+- Because output element \(c_i\) depends only on \(a_i\) and \(b_i\), the workload is embarrassingly parallel. Every thread computes its unique 1D global index with =blockDim.x * blockIdx.x + threadIdx.x= and performs one addition.
+- The grid launch uses ceiling division =(numElements + threadsPerBlock - 1) / threadsPerBlock= so the grid always supplies at least =numElements= threads. With 50 elements and 256 threads per block, CUDA launches 1 block, and the bounds check =if (i < numElements)= stops the spare 206 threads from touching memory past the end of the arrays.
+- The =main= function establishes the classic CUDA host-device lifecycle that reappears across every tutorial in this series. You allocate host memory with =malloc=, allocate GPU memory with =cudaMalloc=, copy inputs with =cudaMemcpyHostToDevice=, launch the kernel with =<<<blocksPerGrid, threadsPerBlock>>>=, copy results back with =cudaMemcpyDeviceToHost=, and release both allocations with =free= and =cudaFree=.
+- Watch out for two beginner pitfalls. Dropping the =if (i < numElements)= guard triggers out-of-bounds global memory writes in the final block, and launching a GPU kernel on tiny vectors like 50 elements spends far more time copying data over PCIe than adding numbers (real speedups appear once \(n\) reaches tens of thousands or millions).
+
+Source file [[file:cuda/01.vectorAdd.cu][01.vectorAdd.cu]]. Compile and run with =nvcc 01.vectorAdd.cu -o vectorAdd && ./vectorAdd=.
+
+*CUDA C++*
+
+#+begin_src cpp
+#include <iostream> // for std::cout
+#include <cuda_runtime.h> // for CUDA runtime functions
+#include <device_launch_parameters.h> // for CUDA kernel launch parameters
+
+__global__ void vectorAdd(const int *a, 
+                          const int *b, 
+                          int *c, 
+                          int numElements) {
+    // Calculate the global index for the current thread
+    int i = blockDim.x * blockIdx.x + threadIdx.x;
+
+    // Ensure we don't go out of bounds
+    if (i < numElements){
+        // Add corresponding elements of input vectors
+        c[i] = a[i] + b[i];
+    }
+}
+
+int main() {
+    // Number of elements in vectors
+    int numElements = 50;
+
+    // Calculate the size of the data
+    size_t size = numElements * sizeof(int);
+
+    // Declare pointers for host and device vectors
+    int *hostA, *hostB, *hostC;
+    int *deviceA, *deviceB, *deviceC;
+
+    // Allocate memory for host vectors
+    hostA = (int*) malloc(size);
+    hostB = (int*) malloc(size);
+    hostC = (int*) malloc(size);
+
+    // Initialize input vectors
+    for (int i = 0; i < numElements; i++){
+        hostA[i] = i;
+        hostB[i] = i*2;
+    }
+
+    // Allocate memory for device vectors
+    cudaMalloc((void**)&deviceA, size);
+    cudaMalloc((void**)&deviceB, size);
+    cudaMalloc((void**)&deviceC, size);
+
+    // Copy host vectors to device
+    cudaMemcpy(deviceA, hostA, size, cudaMemcpyHostToDevice);
+    cudaMemcpy(deviceB, hostB, size, cudaMemcpyHostToDevice);
+
+    // Define grid and block dimensions
+    int threadsPerBlock = 256;
+    int blocksPerGrid = (numElements + threadsPerBlock - 1) / threadsPerBlock;
+
+    // Launch the vectorAdd kernel
+    vectorAdd<<<blocksPerGrid, threadsPerBlock>>>(deviceA, deviceB, deviceC, numElements);
+
+    // Copy result vector from device to host
+    cudaMemcpy(hostC, deviceC, size, cudaMemcpyDeviceToHost);
+
+    // Print the results
+    for (int i = 0; i < numElements; i++){
+        std::cout << hostA[i] << " + " << hostB[i] << " = " << hostC[i] << std::endl;
+    }
+
+    // Free the memory allocated for host vectors
+    free(hostA);
+    free(hostB);
+    free(hostC);
+
+    // Free the memory allocated for device vectors
+    cudaFree(deviceA);
+    cudaFree(deviceB);
+    cudaFree(deviceC);
+
+    return 0;
+}
+#+end_src
+
+*CUDA Rust (cuda-oxide)*
+
+#+begin_src rust
+// src/main.rs — build and run with: cargo oxide run --release
+use cuda_core::{CudaContext, DeviceBuffer, LaunchConfig};
+use cuda_device::{DisjointSlice, cuda_module, kernel, thread};
+
+#[cuda_module]
+mod kernels {
+    use super::*;
+
+    #[kernel]
+    pub fn vector_add(a: &[i32], b: &[i32], mut c: DisjointSlice<i32>) {
+        // Calculate the global 1D index for the current thread
+        let idx = thread::index_1d();
+        let i = idx.get();
+
+        // Bounds-checked mutable access ensures we never write out of bounds
+        if let Some(out) = c.get_mut(idx) {
+            *out = a[i] + b[i];
+        }
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let num_elements = 50usize;
+
+    // Initialise host vectors
+    let host_a: Vec<i32> = (0..num_elements as i32).collect();
+    let host_b: Vec<i32> = (0..num_elements as i32).map(|i| i * 2).collect();
+
+    // Acquire GPU context and default stream
+    let ctx = CudaContext::new(0)?;
+    let stream = ctx.default_stream();
+
+    // Allocate device buffers and copy host inputs to GPU
+    let device_a = DeviceBuffer::from_host(&stream, &host_a)?;
+    let device_b = DeviceBuffer::from_host(&stream, &host_b)?;
+    let mut device_c = DeviceBuffer::<i32>::zeroed(&stream, num_elements)?;
+
+    // Load compiled PTX module and launch the kernel
+    let module = kernels::load(&ctx)?;
+    let cfg = LaunchConfig::for_num_elems(num_elements as u32);
+    unsafe {
+        module.vector_add(&stream, cfg, &device_a, &device_b, &mut device_c)?;
+    }
+
+    // Copy result vector back to host (device buffers drop automatically)
+    let host_c = device_c.to_host_vec(&stream)?;
+    for i in 0..num_elements {
+        println!("{} + {} = {}", host_a[i], host_b[i], host_c[i]);
+    }
+    Ok(())
+}
+#+end_src
+
+** 02. Hadamard (Element-Wise) Product
+:PROPERTIES:
+:CUSTOM_ID: 02-hadamard-element-wise-product
+:END:
+- Given two vectors \(\mathbf{a}\) and \(\mathbf{b}\) of the same dimension \(n\), their Hadamard (or element-wise) product scales each component of \(\mathbf{a}\) directly by the matching component of \(\mathbf{b}\),
+
+\[\mathbf{a} \odot \mathbf{b} = (a_1 b_1, \, a_2 b_2, \, \dots, \, a_n b_n)\]
+
+- Element-wise multiplication shows up everywhere in deep learning and vision, including gating mechanisms in LSTMs and SwiGLU blocks, dropout and attention masks, and per-pixel image blending where every pixel is transformed independently.
+- The parallelisation pattern mirrors vector addition (one thread per index with a bounds guard), moving from integers to single-precision =float= arrays populated by a small host helper =randomFloat=.
+- Watch out for two subtle type details when adapting this pattern to large workloads. First, =numElements= in the kernel parameter list is typed as =float= rather than =int=; that works harmlessly for small arrays, whereas production kernels should keep lengths as =int= or =size_t= because 32-bit floats lose exact integer precision beyond \(2^{24}\) (about 16.7 million). Second, dividing =rand()= by =1000= scales values rather than bounding them to \([0, 1]\) (for \([0, 1]\), divide by =RAND_MAX=).
+
+Source file [[file:cuda/02.vectorHadamard.cu][02.vectorHadamard.cu]]. Compile and run with =nvcc 02.vectorHadamard.cu -o vectorHadamard && ./vectorHadamard=.
+
+*CUDA C++*
+
+#+begin_src cpp
+// Include necessary libraries
+#include <ctime>
+#include <cstdlib>
+#include <iostream>
+#include <cuda_runtime.h>
+#include <device_launch_parameters.h>
+
+__global__ void vectorHadamard(const float *a,
+                          const float *b,
+                          float *c,
+                          float numElements){
+    // Calculate the unique index for the thread
+    int idx = blockDim.x * blockIdx.x + threadIdx.x;
+    // Check if index is within the range of elements
+    if (idx < numElements){
+        // Perform the multiplication
+        c[idx] = a[idx] * b[idx];
+    }
+}
+
+// Function to generate a random float
+float randomFloat(int randMax = 1000){
+    // Return a random float between 0 and 1
+    return static_cast<float>(rand()) / static_cast<float>(randMax);
+}
+
+// Main function
+int main(){
+    // Seed the random number generator
+    srand(time(0));
+
+    // Define the number of elements in the vectors
+    int numElements = 100;
+
+    // Calculate the size of the vectors in bytes
+    size_t size = numElements * sizeof(float);
+        
+    // Declare pointers for host and device vectors
+    float *hostA, *hostB, *hostC;
+    float *deviceA, *deviceB, *deviceC;
+
+    // Allocate memory for host vectors
+    hostA = (float*) malloc(size);
+    hostB = (float*) malloc(size);
+    hostC = (float*) malloc(size);
+
+    // Initialize host vectors with random floats
+    for (int idx = 0; idx < numElements; idx++){
+        hostA[idx] = randomFloat();
+        hostB[idx] = randomFloat();
+    }
+
+    // Allocate memory for device vectors
+    cudaMalloc((void**)&deviceA, size);
+    cudaMalloc((void**)&deviceB, size);
+    cudaMalloc((void**)&deviceC, size);
+
+    // Copy host vectors to device
+    cudaMemcpy(deviceA, hostA, size, cudaMemcpyHostToDevice);
+    cudaMemcpy(deviceB, hostB, size, cudaMemcpyHostToDevice);
+
+    // Define the number of threads per block and the number of blocks per grid
+    int threadsPerBlock = 256;
+    int blocksPerGrid = (numElements + threadsPerBlock - 1) / threadsPerBlock;
+
+    // Launch the vector multiplication kernel
+    vectorHadamard<<<blocksPerGrid, threadsPerBlock>>>(deviceA, deviceB, deviceC, numElements);
+
+    // Copy the result vector from device to host
+    cudaMemcpy(hostC, deviceC, size, cudaMemcpyDeviceToHost);
+
+    // Print the results of the multiplication
+    for (int idx = 0; idx < numElements; idx++){
+        std::cout << hostA[idx] << " * " << hostB[idx] << " = " << hostC[idx] << std::endl;
+    }
+
+    // Free the memory allocated for host vectors
+    free(hostA);
+    free(hostB);
+    free(hostC);
+
+    // Free the memory allocated for device vectors
+    cudaFree(deviceA);
+    cudaFree(deviceB);
+    cudaFree(deviceC);
+}
+#+end_src
+
+*CUDA Rust (cuda-oxide)*
+
+#+begin_src rust
+// src/main.rs — build and run with: cargo oxide run --release
+use cuda_core::{CudaContext, DeviceBuffer, LaunchConfig};
+use cuda_device::{DisjointSlice, cuda_module, kernel, thread};
+
+#[cuda_module]
+mod kernels {
+    use super::*;
+
+    #[kernel]
+    pub fn vector_hadamard(a: &[f32], b: &[f32], mut c: DisjointSlice<f32>) {
+        let idx = thread::index_1d();
+        let i = idx.get();
+        if let Some(out) = c.get_mut(idx) {
+            *out = a[i] * b[i];
+        }
+    }
+}
+
+fn lcg_f32(state: &mut u64) -> f32 {
+    *state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+    ((*state >> 33) as f32) / (u32::MAX as f32)
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let num_elements = 100usize;
+    let mut rng = 42u64;
+    let host_a: Vec<f32> = (0..num_elements).map(|_| lcg_f32(&mut rng)).collect();
+    let host_b: Vec<f32> = (0..num_elements).map(|_| lcg_f32(&mut rng)).collect();
+
+    let ctx = CudaContext::new(0)?;
+    let stream = ctx.default_stream();
+
+    let device_a = DeviceBuffer::from_host(&stream, &host_a)?;
+    let device_b = DeviceBuffer::from_host(&stream, &host_b)?;
+    let mut device_c = DeviceBuffer::<f32>::zeroed(&stream, num_elements)?;
+
+    let module = kernels::load(&ctx)?;
+    let cfg = LaunchConfig::for_num_elems(num_elements as u32);
+    unsafe {
+        module.vector_hadamard(&stream, cfg, &device_a, &device_b, &mut device_c)?;
+    }
+
+    let host_c = device_c.to_host_vec(&stream)?;
+    for i in 0..num_elements {
+        println!("{} * {} = {}", host_a[i], host_b[i], host_c[i]);
+    }
+    Ok(())
+}
+#+end_src
+
+** 03. Vector Dot Product
+:PROPERTIES:
+:CUSTOM_ID: 03-vector-dot-product
+:END:
+- The dot product of two \(n\)-dimensional vectors \(\mathbf{a}\) and \(\mathbf{b}\) multiplies matching pairs and sums everything into a single scalar,
+
+\[\mathbf{a} \cdot \mathbf{b} = \sum_{i=1}^{n} a_i b_i = a_1 b_1 + a_2 b_2 + \dots + a_n b_n\]
+
+- Geometrically, \(\mathbf{a} \cdot \mathbf{b} = \|\mathbf{a}\| \|\mathbf{b}\| \cos\theta\), measuring the cosine of the angle between the two vectors scaled by their magnitudes. It is commutative, distributive, and linear, and powers orthogonality tests (\(\mathbf{a} \cdot \mathbf{b} = 0\)), vector projections, physical work calculations, matrix multiplication, and transformer attention.
+- Unlike Tutorials 01 and 02, this operation is a *parallel reduction* (many inputs collapsing into one output). If hundreds of threads tried to execute =*c += a[idx] * b[idx]= at once, concurrent read-modify-write operations would overwrite one another in a classic race condition.
+- To stay race-free, each thread computes its own element product =a[idx] * b[idx]= and commits it into =*c= using =atomicAdd(c, a[idx] * b[idx])=, which guarantees that only one thread updates the shared memory address at a time.
+- Watch out for two production realities with global =atomicAdd=. First, =cudaMalloc= does not zero device memory, so always call =cudaMemset(deviceC, 0, sizeof(float))= before an accumulation kernel in production code so stale bytes never leak into the sum. Second, having every single thread contend on one global address serialises memory traffic at scale; high-performance kernels perform a *shared-memory tree reduction* inside each block (halving active threads at each step with =__syncthreads()=, or using warp shuffles) and emit only one =atomicAdd= per block.
+
+Source file [[file:cuda/03.vectorDot.cu][03.vectorDot.cu]]. Compile and run with =nvcc 03.vectorDot.cu -o vectorDot && ./vectorDot=.
+
+*CUDA C++*
+
+#+begin_src cpp
+// Include necessary libraries
+#include <ctime>
+#include <cstdlib>
+#include <iostream>
+#include <cuda_runtime.h>
+#include <device_launch_parameters.h>
+
+// CUDA kernel function to compute the dot product of two vectors
+__global__ void vectorDot(const float *a, const float *b, float *c, int numElements) {
+    // Calculate the unique index for the thread
+    int idx = blockDim.x * blockIdx.x + threadIdx.x;
+    // Check if index is within the range of elements
+    if (idx < numElements){
+        // Perform the multiplication and add to the result
+        atomicAdd(c, a[idx] * b[idx]);
+    }
+}
+
+// Function to generate a random float
+float randomFloat(int randMax = 1000){
+    // Return a random float between 0 and 1
+    return static_cast<float>(rand()) / static_cast<float>(randMax);
+}
+
+// Main function
+int main(){
+    // Seed the random number generator
+    srand(time(0));
+
+    // Define the number of elements in the vectors
+    int numElements = 300;
+
+    // Calculate the size of the vectors in bytes
+    size_t size = numElements * sizeof(float);
+        
+    // Declare pointers for host and device vectors
+    float *hostA, *hostB, *hostC;
+    float *deviceA, *deviceB, *deviceC;
+
+    // Allocate memory for host vectors
+    hostA = (float*) malloc(size);
+    hostB = (float*) malloc(size);
+    hostC = (float*) malloc(sizeof(float)); // Only need space for one float for the result
+
+    // Initialize host vectors with random floats
+    for (int idx = 0; idx < numElements; idx++){
+        hostA[idx] = randomFloat();
+        hostB[idx] = randomFloat();
+    }
+
+    // Allocate memory for device vectors
+    cudaMalloc((void**)&deviceA, size);
+    cudaMalloc((void**)&deviceB, size);
+    cudaMalloc((void**)&deviceC, sizeof(float)); // Only need space for one float for the result
+
+    // Copy host vectors to device
+    cudaMemcpy(deviceA, hostA, size, cudaMemcpyHostToDevice);
+    cudaMemcpy(deviceB, hostB, size, cudaMemcpyHostToDevice);
+
+    // Define the number of threads per block and the number of blocks per grid
+    int threadsPerBlock = 256;
+    int blocksPerGrid = (numElements + threadsPerBlock - 1) / threadsPerBlock;
+
+    // Launch the vector dot product kernel
+    vectorDot<<<blocksPerGrid, threadsPerBlock>>>(deviceA, deviceB, deviceC, numElements);
+
+    // Copy the result from device to host
+    cudaMemcpy(hostC, deviceC, sizeof(float), cudaMemcpyDeviceToHost);
+
+    // Print the result of the dot product
+    std::cout << "Dot product: " << *hostC << std::endl;
+
+    // Free the memory allocated for host vectors
+    free(hostA);
+    free(hostB);
+    free(hostC);
+
+    // Free the memory allocated for device vectors
+    cudaFree(deviceA);
+    cudaFree(deviceB);
+    cudaFree(deviceC);
+}
+#+end_src
+
+*CUDA Rust (cuda-oxide)*
+
+#+begin_src rust
+// src/main.rs — build and run with: cargo oxide run --release
+use cuda_core::{CudaContext, DeviceBuffer, LaunchConfig};
+use cuda_device::atomic::{AtomicOrdering, DeviceAtomicF32};
+use cuda_device::{cuda_module, kernel, thread};
+
+#[cuda_module]
+mod kernels {
+    use super::*;
+
+    #[kernel]
+    pub fn vector_dot(a: &[f32], b: &[f32], c: &[DeviceAtomicF32]) {
+        let i = thread::index_1d().get();
+        if i < a.len() {
+            c[0].fetch_add(a[i] * b[i], AtomicOrdering::Relaxed);
+        }
+    }
+}
+
+fn lcg_f32(state: &mut u64) -> f32 {
+    *state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+    ((*state >> 33) as f32) / (u32::MAX as f32)
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let num_elements = 300usize;
+    let mut rng = 42u64;
+    let host_a: Vec<f32> = (0..num_elements).map(|_| lcg_f32(&mut rng)).collect();
+    let host_b: Vec<f32> = (0..num_elements).map(|_| lcg_f32(&mut rng)).collect();
+
+    let ctx = CudaContext::new(0)?;
+    let stream = ctx.default_stream();
+
+    let device_a = DeviceBuffer::from_host(&stream, &host_a)?;
+    let device_b = DeviceBuffer::from_host(&stream, &host_b)?;
+    // Zero-initialised accumulator prevents stale GPU memory from corrupting the sum
+    let device_c = DeviceBuffer::<f32>::zeroed(&stream, 1)?;
+
+    let module = kernels::load(&ctx)?;
+    let cfg = LaunchConfig::for_num_elems(num_elements as u32);
+    unsafe {
+        module.vector_dot(&stream, cfg, &device_a, &device_b, &device_c)?;
+    }
+
+    let host_c = device_c.to_host_vec(&stream)?;
+    println!("Dot product: {}", host_c[0]);
+    Ok(())
+}
+#+end_src
+
+** 04. Vector \(L_p\) Norm
+:PROPERTIES:
+:CUSTOM_ID: 04-vector-l_p-norm
+:END:
+- Comparing scalars like \(10 > 5\) is trivial, whereas quantifying the overall size of a vector requires a norm. The familiar Euclidean (\(L_2\)) norm measures straight-line distance from the origin \((0, 0, \dots, 0)\) to the point \(\mathbf{v}\),
+
+\[\|\mathbf{v}\|_2 = \sqrt{(v_1 - 0)^2 + (v_2 - 0)^2 + \dots + (v_n - 0)^2} = \sqrt{v_1^2 + v_2^2 + \dots + v_n^2}\]
+
+- Generalising the exponent to any \(p \ge 1\) gives the generic \(L_p\) norm implemented here,
+
+\[\|\mathbf{v}\|_p = \left( |v_1|^p + |v_2|^p + \dots + |v_n|^p \right)^{1/p}\]
+
+- The parallelisation splits work cleanly between GPU and CPU. The GPU handles the heavy \(O(n)\) reduction (raising every element to the \(p\)-th power and accumulating into =*norm= with =atomicAdd=), and once the single scalar returns to the host, the CPU computes the cheap \(O(1)\) root =pow(*hostNorm, 1.0/p)=.
+- Watch out for three practical improvements when taking this beyond a teaching example. Zero =devicetNorm= with =cudaMemset= before launching =vectorNorm=, wrap =vector[idx]= in =fabsf(...)= so odd values of \(p\) (like the \(L_1\) norm) work properly on negative numbers, and for the common \(p = 2\) case replace =pow(v, 2)= with =v * v= to avoid an expensive floating-point power call.
+
+Source file [[file:cuda/04.vectorNorm.cu][04.vectorNorm.cu]]. Compile and run with =nvcc 04.vectorNorm.cu -o vectorNorm && ./vectorNorm=.
+
+*CUDA C++*
+
+#+begin_src cpp
+// Include necessary libraries
+#include <ctime>
+#include <cstdlib>
+#include <iostream>
+#include <cuda_runtime.h>
+#include <device_launch_parameters.h>
+
+__global__ void vectorNorm(const float *vector, float *norm, int p, int numElements) {
+    int idx = blockDim.x * blockIdx.x + threadIdx.x;
+    if (idx < numElements){
+        // Perform the multiplication and add to the result
+        atomicAdd(norm, pow(vector[idx], p));
+    }
+}
+
+float randomFloat(int randMax = 1000){
+    return static_cast<float>(rand()) / static_cast<float>(randMax);
+}
+
+int main(){
+    // Initialize pointer for host and device vectors
+    srand(time(0));
+    int p = 2;
+    int numElements = 300;
+    size_t size = numElements * sizeof(float);
+    float *hostVector, *hostNorm;
+    float *deviceVector, *devicetNorm;
+
+    // Allocate memory for host vectors
+    hostVector = (float*) malloc(size);
+    hostNorm = (float*) malloc(sizeof(float)); // Only need space for one float for the result
+
+    // Initialize host vectors with random floats
+    for (int idx = 0; idx < numElements; idx++){
+        hostVector[idx] = randomFloat();
+    }
+
+    // Allocate memory for device vectors
+    cudaMalloc((void**)&deviceVector, size);
+    cudaMalloc((void**)&devicetNorm, sizeof(float)); // Only need space for one float for the result
+
+    // Copy host vectors to device
+    cudaMemcpy(deviceVector, hostVector, size, cudaMemcpyHostToDevice);
+
+    // Define the number of threads per block and the number of blocks per grid
+    int threadsPerBlock = 256;
+    int blocksPerGrid = (numElements + threadsPerBlock - 1) / threadsPerBlock;
+
+    // Launch the vector vector norm kernel
+    vectorNorm<<<blocksPerGrid, threadsPerBlock>>>(deviceVector, devicetNorm, p, numElements);
+
+    // Copy the result from device to host
+    cudaMemcpy(hostNorm, devicetNorm, sizeof(float), cudaMemcpyDeviceToHost);
+
+    // take the square root of the result
+    *hostNorm = pow(*hostNorm, 1.0/p);
+
+    // Print the result of the vector norm
+    std::cout << "Vector Norm: " << *hostNorm << std::endl;
+
+    // Free the memory allocated for host vectors
+    free(hostVector);
+    free(hostNorm);
+
+    // Free the memory allocated for device vectors
+    cudaFree(deviceVector);
+    cudaFree(devicetNorm);
+}
+#+end_src
+
+*CUDA Rust (cuda-oxide)*
+
+#+begin_src rust
+// src/main.rs — build and run with: cargo oxide run --release
+use cuda_core::{CudaContext, DeviceBuffer, LaunchConfig};
+use cuda_device::atomic::{AtomicOrdering, DeviceAtomicF32};
+use cuda_device::{cuda_module, kernel, thread};
+
+#[cuda_module]
+mod kernels {
+    use super::*;
+
+    #[kernel]
+    pub fn vector_norm(vector: &[f32], norm: &[DeviceAtomicF32], p: i32) {
+        let i = thread::index_1d().get();
+        if i < vector.len() {
+            norm[0].fetch_add(vector[i].abs().powi(p), AtomicOrdering::Relaxed);
+        }
+    }
+}
+
+fn lcg_f32(state: &mut u64) -> f32 {
+    *state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+    ((*state >> 33) as f32) / (u32::MAX as f32)
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let p = 2i32;
+    let num_elements = 300usize;
+    let mut rng = 42u64;
+    let host_vector: Vec<f32> = (0..num_elements).map(|_| lcg_f32(&mut rng)).collect();
+
+    let ctx = CudaContext::new(0)?;
+    let stream = ctx.default_stream();
+
+    let device_vector = DeviceBuffer::from_host(&stream, &host_vector)?;
+    let device_norm = DeviceBuffer::<f32>::zeroed(&stream, 1)?;
+
+    let module = kernels::load(&ctx)?;
+    let cfg = LaunchConfig::for_num_elems(num_elements as u32);
+    unsafe {
+        module.vector_norm(&stream, cfg, &device_vector, &device_norm, p)?;
+    }
+
+    let sum_p = device_norm.to_host_vec(&stream)?[0];
+    let norm = sum_p.powf(1.0 / p as f32);
+    println!("Vector Norm: {norm}");
+    Ok(())
+}
+#+end_src
+
+** 05. Cosine Similarity
+:PROPERTIES:
+:CUSTOM_ID: 05-cosine-similarity
+:END:
+- Cosine similarity measures how closely two non-zero vectors align in direction, independent of their lengths, by taking the cosine of the angle \(\theta\) between them,
+
+\[\cos(\theta) = \frac{\mathbf{a} \cdot \mathbf{b}}{\|\mathbf{a}\|_2 \, \|\mathbf{b}\|_2}\]
+
+- Values lie in \([-1, 1]\), where \(1\) means identical direction, \(0\) means orthogonal (90 degrees apart, no directional similarity), and \(-1\) means diametrically opposite. Normalising by the two magnitudes makes cosine similarity the go-to metric in natural language processing and semantic retrieval, where long and short documents about the same topic should still score close to \(1\).
+- This tutorial demonstrates composing multiple modular kernels in sequence (=dotProduct=, then =vectorMagnitude= for \(\mathbf{a}\), then =vectorMagnitude= for \(\mathbf{b}\)). Because all three launches target the default CUDA stream, the GPU runs them in order and =cudaMemcpyDeviceToHost= synchronises before the CPU finishes the square roots and final division.
+- Watch out for memory traffic and zero-initialisation. Remember to zero =deviceDotProduct=, =deviceMagnitudeA=, and =deviceMagnitudeB= with =cudaMemset= in production before launch, and guard against division by zero if either vector has zero norm. Notice too that launching three separate kernels reads both input vectors twice from global memory; fusing all three accumulations into a single kernel pass (paired with shared-memory block reductions) halves memory bandwidth usage and removes two launch overheads.
+
+Source file [[file:cuda/05.vectorSimilarity.cu][05.vectorSimilarity.cu]]. Compile and run with =nvcc 05.vectorSimilarity.cu -o vectorSimilarity && ./vectorSimilarity=.
+
+*CUDA C++*
+
+#+begin_src cpp
+// Include necessary libraries
+#include <ctime>
+#include <cstdlib>
+#include <iostream>
+#include <cuda_runtime.h>
+#include <device_launch_parameters.h>
+
+__global__ void dotProduct(const float *a, const float *b, float *c, int numElements) {
+    int idx = blockDim.x * blockIdx.x + threadIdx.x;
+    if (idx < numElements){
+        atomicAdd(c, a[idx] * b[idx]);
+    }
+}
+
+__global__ void vectorMagnitude(const float *vector, float *magnitude, int numElements) {
+    int idx = blockDim.x * blockIdx.x + threadIdx.x;
+    if (idx < numElements){
+        atomicAdd(magnitude, vector[idx] * vector[idx]);
+    }
+}
+
+float randomFloat(int randMax = 1000){
+    return static_cast<float>(rand()) / static_cast<float>(randMax);
+}
+
+int main(){
+    srand(time(0));
+    int numElements = 300;
+    size_t size = numElements * sizeof(float);
+    float *hostVectorA, *hostVectorB, *hostDotProduct, *hostMagnitudeA, *hostMagnitudeB;
+    float *deviceVectorA, *deviceVectorB, *deviceDotProduct, *deviceMagnitudeA, *deviceMagnitudeB;
+
+    hostVectorA = (float*) malloc(size);
+    hostVectorB = (float*) malloc(size);
+    hostDotProduct = (float*) malloc(sizeof(float));
+    hostMagnitudeA = (float*) malloc(sizeof(float));
+    hostMagnitudeB = (float*) malloc(sizeof(float));
+
+    for (int idx = 0; idx < numElements; idx++){
+        hostVectorA[idx] = randomFloat();
+        hostVectorB[idx] = randomFloat();
+    }
+
+    cudaMalloc((void**)&deviceVectorA, size);
+    cudaMalloc((void**)&deviceVectorB, size);
+    cudaMalloc((void**)&deviceDotProduct, sizeof(float));
+    cudaMalloc((void**)&deviceMagnitudeA, sizeof(float));
+    cudaMalloc((void**)&deviceMagnitudeB, sizeof(float));
+
+    cudaMemcpy(deviceVectorA, hostVectorA, size, cudaMemcpyHostToDevice);
+    cudaMemcpy(deviceVectorB, hostVectorB, size, cudaMemcpyHostToDevice);
+
+    int threadsPerBlock = 256;
+    int blocksPerGrid = (numElements + threadsPerBlock - 1) / threadsPerBlock;
+
+    dotProduct<<<blocksPerGrid, threadsPerBlock>>>(deviceVectorA, deviceVectorB, deviceDotProduct, numElements);
+    vectorMagnitude<<<blocksPerGrid, threadsPerBlock>>>(deviceVectorA, deviceMagnitudeA, numElements);
+    vectorMagnitude<<<blocksPerGrid, threadsPerBlock>>>(deviceVectorB, deviceMagnitudeB, numElements);
+
+    cudaMemcpy(hostDotProduct, deviceDotProduct, sizeof(float), cudaMemcpyDeviceToHost);
+    cudaMemcpy(hostMagnitudeA, deviceMagnitudeA, sizeof(float), cudaMemcpyDeviceToHost);
+    cudaMemcpy(hostMagnitudeB, deviceMagnitudeB, sizeof(float), cudaMemcpyDeviceToHost);
+
+    *hostMagnitudeA = sqrt(*hostMagnitudeA);
+    *hostMagnitudeB = sqrt(*hostMagnitudeB);
+
+    float cosineSimilarity = *hostDotProduct / (*hostMagnitudeA * *hostMagnitudeB);
+
+    std::cout << "Cosine Similarity: " << cosineSimilarity << std::endl;
+
+    free(hostVectorA);
+    free(hostVectorB);
+    free(hostDotProduct);
+    free(hostMagnitudeA);
+    free(hostMagnitudeB);
+
+    cudaFree(deviceVectorA);
+    cudaFree(deviceVectorB);
+    cudaFree(deviceDotProduct);
+    cudaFree(deviceMagnitudeA);
+    cudaFree(deviceMagnitudeB);
+}
+#+end_src
+
+*CUDA Rust (cuda-oxide)*
+
+#+begin_src rust
+// src/main.rs — build and run with: cargo oxide run --release
+use cuda_core::{CudaContext, DeviceBuffer, LaunchConfig};
+use cuda_device::atomic::{AtomicOrdering, DeviceAtomicF32};
+use cuda_device::{cuda_module, kernel, thread};
+
+#[cuda_module]
+mod kernels {
+    use super::*;
+
+    #[kernel]
+    pub fn dot_product(a: &[f32], b: &[f32], out: &[DeviceAtomicF32]) {
+        let i = thread::index_1d().get();
+        if i < a.len() {
+            out[0].fetch_add(a[i] * b[i], AtomicOrdering::Relaxed);
+        }
+    }
+
+    #[kernel]
+    pub fn vector_magnitude(vector: &[f32], magnitude: &[DeviceAtomicF32]) {
+        let i = thread::index_1d().get();
+        if i < vector.len() {
+            magnitude[0].fetch_add(vector[i] * vector[i], AtomicOrdering::Relaxed);
+        }
+    }
+}
+
+fn lcg_f32(state: &mut u64) -> f32 {
+    *state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+    ((*state >> 33) as f32) / (u32::MAX as f32)
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let num_elements = 300usize;
+    let mut rng = 42u64;
+    let host_a: Vec<f32> = (0..num_elements).map(|_| lcg_f32(&mut rng)).collect();
+    let host_b: Vec<f32> = (0..num_elements).map(|_| lcg_f32(&mut rng)).collect();
+
+    let ctx = CudaContext::new(0)?;
+    let stream = ctx.default_stream();
+
+    let device_a = DeviceBuffer::from_host(&stream, &host_a)?;
+    let device_b = DeviceBuffer::from_host(&stream, &host_b)?;
+    let device_dot = DeviceBuffer::<f32>::zeroed(&stream, 1)?;
+    let device_mag_a = DeviceBuffer::<f32>::zeroed(&stream, 1)?;
+    let device_mag_b = DeviceBuffer::<f32>::zeroed(&stream, 1)?;
+
+    let module = kernels::load(&ctx)?;
+    let cfg = LaunchConfig::for_num_elems(num_elements as u32);
+    unsafe {
+        module.dot_product(&stream, cfg, &device_a, &device_b, &device_dot)?;
+        module.vector_magnitude(&stream, cfg, &device_a, &device_mag_a)?;
+        module.vector_magnitude(&stream, cfg, &device_b, &device_mag_b)?;
+    }
+
+    let dot = device_dot.to_host_vec(&stream)?[0];
+    let mag_a = device_mag_a.to_host_vec(&stream)?[0].sqrt();
+    let mag_b = device_mag_b.to_host_vec(&stream)?[0].sqrt();
+    let cosine_similarity = dot / (mag_a * mag_b);
+
+    println!("Cosine Similarity: {cosine_similarity}");
+    Ok(())
+}
+#+end_src
+
+** 06. Pearson Correlation Coefficient
+:PROPERTIES:
+:CUSTOM_ID: 06-pearson-correlation-coefficient
+:END:
+- The Pearson correlation coefficient \(r\) measures the linear relationship between two variables \(\mathbf{x}\) and \(\mathbf{y}\), returning \(-1\) for a perfect negative linear relationship, \(0\) for no linear correlation, and \(+1\) for a perfect positive linear relationship,
+
+\[r = \frac{\sum_{i=1}^{n} (x_i - \bar{x})(y_i - \bar{y})}{\sqrt{\sum_{i=1}^{n} (x_i - \bar{x})^2 \cdot \sum_{i=1}^{n} (y_i - \bar{y})^2}}\]
+
+- While cosine similarity compares raw angles from the origin, Pearson correlation first centres both vectors by subtracting their means \(\bar{x}\) and \(\bar{y}\), measuring how the two variables move together around their respective averages. Geometrically, Pearson \(r\) is simply the cosine similarity of the two mean-centred vectors.
+- The parallelisation strategy blends CPU and GPU work cleanly. The host computes =meanA= and =meanB=, passes them by value into three sub-kernels (=calculateNumerator= and two launches of =calculateDenominator=), retrieves the three reduced sums, and combines them on the CPU.
+- Watch out for the classic trade-off between modularity and kernel launch overhead. Splitting a complex formula into small sub-kernels makes learning and debugging effortless, yet every kernel launch adds microsecond-level overhead and extra reads from global memory. For large production datasets, fuse the numerator and both denominators into a single kernel pass (and always zero device accumulators with =cudaMemset= before =atomicAdd=, plus guard against zero-variance inputs).
+
+Source file [[file:cuda/06.vectorCorrelation.cu][06.vectorCorrelation.cu]]. Compile and run with =nvcc 06.vectorCorrelation.cu -o vectorCorrelation && ./vectorCorrelation=.
+
+*CUDA C++*
+
+#+begin_src cpp
+// Include necessary libraries
+#include <ctime>
+#include <cstdlib>
+#include <iostream>
+#include <cuda_runtime.h>
+#include <device_launch_parameters.h>
+
+__global__ void calculateNumerator(const float *a, const float *b, float *numerator, float meanA, float meanB, int numElements) {
+    int idx = blockDim.x * blockIdx.x + threadIdx.x;
+    if (idx < numElements){
+        atomicAdd(numerator, (a[idx] - meanA) * (b[idx] - meanB));
+    }
+}
+
+__global__ void calculateDenominator(const float *vector, float *denominator, float meanB, int numElements) {
+    int idx = blockDim.x * blockIdx.x + threadIdx.x;
+    if (idx < numElements){
+        atomicAdd(denominator, (vector[idx] - meanB) * (vector[idx] - meanB));
+    }
+}
+
+float randomFloat(int randMax = 1000){
+    return static_cast<float>(rand()) / static_cast<float>(randMax);
+}
+
+float calculateMean(float* vector, int numElements){
+    float sum = 0;
+    for(int i = 0; i < numElements; i++){
+        sum += vector[i];
+    }
+    return sum / numElements;
+}
+
+int main(){
+    srand(time(0));
+    int numElements = 300;
+    size_t size = numElements * sizeof(float);
+    float *hostVectorA, *hostVectorB, *hostNumerator, *hostDenominatorA, *hostDenominatorB;
+    float *deviceVectorA, *deviceVectorB, *deviceNumerator, *deviceDenominatorA, *deviceDenominatorB;
+
+    hostVectorA = (float*) malloc(size);
+    hostVectorB = (float*) malloc(size);
+    hostNumerator = (float*) malloc(sizeof(float));
+    hostDenominatorA = (float*) malloc(sizeof(float));
+    hostDenominatorB = (float*) malloc(sizeof(float));
+
+    for (int idx = 0; idx < numElements; idx++){
+        hostVectorA[idx] = randomFloat();
+        hostVectorB[idx] = randomFloat();
+    }
+
+    float meanA = calculateMean(hostVectorA, numElements);
+    float meanB = calculateMean(hostVectorB, numElements);
+
+    cudaMalloc((void**)&deviceVectorA, size);
+    cudaMalloc((void**)&deviceVectorB, size);
+    cudaMalloc((void**)&deviceNumerator, sizeof(float));
+    cudaMalloc((void**)&deviceDenominatorA, sizeof(float));
+    cudaMalloc((void**)&deviceDenominatorB, sizeof(float));
+
+    cudaMemcpy(deviceVectorA, hostVectorA, size, cudaMemcpyHostToDevice);
+    cudaMemcpy(deviceVectorB, hostVectorB, size, cudaMemcpyHostToDevice);
+
+    int threadsPerBlock = 256;
+    int blocksPerGrid = (numElements + threadsPerBlock - 1) / threadsPerBlock;
+
+    calculateNumerator<<<blocksPerGrid, threadsPerBlock>>>(deviceVectorA, deviceVectorB, deviceNumerator, meanA, meanB, numElements);
+    calculateDenominator<<<blocksPerGrid, threadsPerBlock>>>(deviceVectorA, deviceDenominatorA, meanA, numElements);
+    calculateDenominator<<<blocksPerGrid, threadsPerBlock>>>(deviceVectorB, deviceDenominatorB, meanB, numElements);
+
+    cudaMemcpy(hostNumerator, deviceNumerator, sizeof(float), cudaMemcpyDeviceToHost);
+    cudaMemcpy(hostDenominatorA, deviceDenominatorA, sizeof(float), cudaMemcpyDeviceToHost);
+    cudaMemcpy(hostDenominatorB, deviceDenominatorB, sizeof(float), cudaMemcpyDeviceToHost);
+
+    float correlationCoefficient = *hostNumerator / sqrt(*hostDenominatorA * *hostDenominatorB);
+
+    std::cout << "Correlation Coefficient: " << correlationCoefficient << std::endl;
+
+    free(hostVectorA);
+    free(hostVectorB);
+    free(hostNumerator);
+    free(hostDenominatorA);
+    free(hostDenominatorB);
+
+    cudaFree(deviceVectorA);
+    cudaFree(deviceVectorB);
+    cudaFree(deviceNumerator);
+    cudaFree(deviceDenominatorA);
+    cudaFree(deviceDenominatorB);
+}
+#+end_src
+
+*CUDA Rust (cuda-oxide)*
+
+#+begin_src rust
+// src/main.rs — build and run with: cargo oxide run --release
+use cuda_core::{CudaContext, DeviceBuffer, LaunchConfig};
+use cuda_device::atomic::{AtomicOrdering, DeviceAtomicF32};
+use cuda_device::{cuda_module, kernel, thread};
+
+#[cuda_module]
+mod kernels {
+    use super::*;
+
+    #[kernel]
+    pub fn calculate_numerator(
+        a: &[f32],
+        b: &[f32],
+        numerator: &[DeviceAtomicF32],
+        mean_a: f32,
+        mean_b: f32,
+    ) {
+        let i = thread::index_1d().get();
+        if i < a.len() {
+            numerator[0].fetch_add((a[i] - mean_a) * (b[i] - mean_b), AtomicOrdering::Relaxed);
+        }
+    }
+
+    #[kernel]
+    pub fn calculate_denominator(vector: &[f32], denominator: &[DeviceAtomicF32], mean: f32) {
+        let i = thread::index_1d().get();
+        if i < vector.len() {
+            let diff = vector[i] - mean;
+            denominator[0].fetch_add(diff * diff, AtomicOrdering::Relaxed);
+        }
+    }
+}
+
+fn lcg_f32(state: &mut u64) -> f32 {
+    *state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+    ((*state >> 33) as f32) / (u32::MAX as f32)
+}
+
+fn calculate_mean(values: &[f32]) -> f32 {
+    values.iter().sum::<f32>() / values.len() as f32
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let num_elements = 300usize;
+    let mut rng = 42u64;
+    let host_a: Vec<f32> = (0..num_elements).map(|_| lcg_f32(&mut rng)).collect();
+    let host_b: Vec<f32> = (0..num_elements).map(|_| lcg_f32(&mut rng)).collect();
+
+    let mean_a = calculate_mean(&host_a);
+    let mean_b = calculate_mean(&host_b);
+
+    let ctx = CudaContext::new(0)?;
+    let stream = ctx.default_stream();
+
+    let device_a = DeviceBuffer::from_host(&stream, &host_a)?;
+    let device_b = DeviceBuffer::from_host(&stream, &host_b)?;
+    let device_num = DeviceBuffer::<f32>::zeroed(&stream, 1)?;
+    let device_den_a = DeviceBuffer::<f32>::zeroed(&stream, 1)?;
+    let device_den_b = DeviceBuffer::<f32>::zeroed(&stream, 1)?;
+
+    let module = kernels::load(&ctx)?;
+    let cfg = LaunchConfig::for_num_elems(num_elements as u32);
+    unsafe {
+        module.calculate_numerator(&stream, cfg, &device_a, &device_b, &device_num, mean_a, mean_b)?;
+        module.calculate_denominator(&stream, cfg, &device_a, &device_den_a, mean_a)?;
+        module.calculate_denominator(&stream, cfg, &device_b, &device_den_b, mean_b)?;
+    }
+
+    let num = device_num.to_host_vec(&stream)?[0];
+    let den_a = device_den_a.to_host_vec(&stream)?[0];
+    let den_b = device_den_b.to_host_vec(&stream)?[0];
+    let r = num / (den_a * den_b).sqrt();
+
+    println!("Correlation Coefficient: {r}");
+    Ok(())
+}
+#+end_src
+
+** 07. Vector Maximum with Atomic Compare-and-Swap
+:PROPERTIES:
+:CUSTOM_ID: 07-vector-maximum-with-atomic-compare-and-swap
+:END:
+- Finding the maximum value in a vector is another fundamental reduction,
+
+\[m = \max_{1 \le i \le n} v_i\]
+
+- CUDA's built-in =atomicMax= supports integer types only, not 32-bit =float=. To support floating-point maximums safely across thousands of concurrent threads, this tutorial writes a custom =__device__= overload around =atomicCAS= (Atomic Compare-And-Swap).
+- The =atomicCAS(address, compare, val)= intrinsic compares the current 32-bit word at =address= against =compare=; if they match, it writes =val= atomically without interruption and always returns the previous value. By reinterpreting the float pointer as =int*= and converting bit patterns with =__int_as_float= and =__float_as_int=, the =do ... while (assumed != old)= loop retries whenever another thread beats it to the update, guaranteeing a race-free floating-point maximum.
+- Watch out for three important engineering details in this million-element example. First, the host initialisation loop writes =idx <= numElements= instead of =idx < numElements=, stepping one float past the allocated array (tighten that condition to =<= in your own projects). Second, =deviceMax= should be initialised to =-FLT_MAX= (or =hostVector[0]=) before launch so negative-valued vectors still return the true maximum. Third, contending on one global =atomicCAS= spin-loop across 1,000,000 threads is slow; real-world kernels first perform a *shared-memory tree reduction* (halving stride \(s = \text{blockDim.x}/2, \text{blockDim.x}/4, \dots, 1\) with =__syncthreads()=) so only thread =0= of each block calls =atomicMax=.
+
+Source file [[file:cuda/07.vectorMax.cu][07.vectorMax.cu]]. Compile and run with =nvcc 07.vectorMax.cu -o vectorMax && ./vectorMax=.
+
+*CUDA C++*
+
+#+begin_src cpp
+// Include necessary libraries
+#include <ctime>
+#include <cstdlib>
+#include <iostream>
+#include <cuda_runtime.h>
+#include <device_launch_parameters.h>
+
+__device__ float atomicMax(float* address, float val)
+
+{
+    int* address_as_i = (int*) address;
+    int old = *address_as_i, assumed;
+    do {
+        assumed = old;
+        old = ::atomicCAS(address_as_i, assumed,
+            __float_as_int(::fmaxf(val, __int_as_float(assumed))));
+    } while (assumed != old);
+    return __int_as_float(old);
+}
+
+__global__ void vectorMax(const float *vector, float *max, int numElements){
+    int idx = blockDim.x * blockIdx.x + threadIdx.x;
+    if (idx < numElements){
+        atomicMax(max, vector[idx]);
+    }
+}
+
+
+int main(){
+    srand(time(0));
+    int numElements = 1000000;
+    size_t size = numElements * sizeof(float);
+    float *hostVector, *deviceVector;
+    float *hostMax, *deviceMax;
+
+    hostVector = (float*) malloc(size);
+    hostMax = (float*) malloc(sizeof(float));
+
+    // Initialise a random vector of distribution
+    for (int idx = 0; idx <= numElements; idx++){
+        hostVector[idx] = 1.0f * idx;
+    }
+
+    // Allocate device vector and variables
+    cudaMalloc((void**)&deviceVector, size);
+    cudaMalloc((void**)&deviceMax, sizeof(float));
+
+    // Copy host vector to device
+    cudaMemcpy(deviceVector, hostVector, size, cudaMemcpyHostToDevice);
+
+    // Define the number of threads per block and the number of blocks per grid
+    int threadsPerBlock = 256;
+    int blocksPerGrid = (numElements + threadsPerBlock - 1) / threadsPerBlock;
+
+    // Launch the vector max kernel
+    vectorMax<<<blocksPerGrid, threadsPerBlock>>>(deviceVector, deviceMax, numElements);
+    cudaDeviceSynchronize();
+
+    // Copy the result from device to host and print
+    cudaMemcpy(hostMax, deviceMax, sizeof(float), cudaMemcpyDeviceToHost);
+    printf("Max: %f\n", *hostMax);
+
+    // Free the memory allocated for host 
+    free(hostVector);
+    free(hostMax);
+
+    // Free the memory allocated for device 
+    cudaFree(deviceVector);
+    cudaFree(deviceMax);
+}
+#+end_src
+
+*CUDA Rust (cuda-oxide)*
+
+#+begin_src rust
+// src/main.rs — build and run with: cargo oxide run --release
+use cuda_core::{CudaContext, DeviceBuffer, LaunchConfig};
+use cuda_device::atomic::{AtomicOrdering, DeviceAtomicU32};
+use cuda_device::{cuda_module, kernel, thread};
+
+#[cuda_module]
+mod kernels {
+    use super::*;
+
+    #[inline(always)]
+    fn atomic_max_f32(target: &DeviceAtomicU32, val: f32) {
+        let mut old = target.load(AtomicOrdering::Relaxed);
+        loop {
+            let current = f32::from_bits(old);
+            if val <= current {
+                break;
+            }
+            match target.compare_exchange_weak(
+                old,
+                val.to_bits(),
+                AtomicOrdering::Relaxed,
+                AtomicOrdering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => old = actual,
+            }
+        }
+    }
+
+    #[kernel]
+    pub fn vector_max(vector: &[f32], max_bits: &[DeviceAtomicU32]) {
+        let i = thread::index_1d().get();
+        if i < vector.len() {
+            atomic_max_f32(&max_bits[0], vector[i]);
+        }
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let num_elements = 1_000_000usize;
+    let host_vector: Vec<f32> = (0..num_elements).map(|idx| idx as f32).collect();
+
+    let ctx = CudaContext::new(0)?;
+    let stream = ctx.default_stream();
+
+    let device_vector = DeviceBuffer::from_host(&stream, &host_vector)?;
+    let device_max = DeviceBuffer::from_host(&stream, &[f32::NEG_INFINITY.to_bits()])?;
+
+    let module = kernels::load(&ctx)?;
+    let cfg = LaunchConfig::for_num_elems(num_elements as u32);
+    unsafe {
+        module.vector_max(&stream, cfg, &device_vector, &device_max)?;
+    }
+
+    let max_val = f32::from_bits(device_max.to_host_vec(&stream)?[0]);
+    println!("Max: {max_val}");
+    Ok(())
+}
+#+end_src
+
+** 08. Vector Statistics
+:PROPERTIES:
+:CUSTOM_ID: 08-vector-statistics
+:END:
+- Even rich statistical equations decompose cleanly into small, parallel GPU building blocks. This tutorial brings seven foundational descriptive statistics together in one program.
+- *Mean and standard deviation* summarise central tendency and spread around the centre,
+
+\[\mu = \frac{1}{n} \sum_{i=1}^{n} x_i, \qquad \sigma = \sqrt{\frac{1}{n} \sum_{i=1}^{n} (x_i - \mu)^2}\]
+
+- *Z-score normalisation* rescales every element so the vector has mean \(0\) and standard deviation \(1\), bringing measurements from different units onto a single comparable scale,
+
+\[z_i = \frac{x_i - \mu}{\sigma}\]
+
+- *Skewness and kurtosis* capture distribution shape beyond mean and spread. Skewness measures asymmetry (positive means a longer right tail, negative means a longer left tail; when data are heavily skewed, as in finance or economics, the median often represents a typical value better than the mean). Kurtosis measures tailedness and peakedness (higher kurtosis indicates heavier tails and a sharper peak),
+
+\[\text{Skewness} = \frac{1}{n} \sum_{i=1}^{n} \left(\frac{x_i - \mu}{\sigma}\right)^3, \qquad \text{Kurtosis} = \frac{1}{n} \sum_{i=1}^{n} \left(\frac{x_i - \mu}{\sigma}\right)^4\]
+
+- *Sample variance and sample covariance* quantify spread and joint linear co-movement using Bessel's correction \(n - 1\),
+
+\[s^2 = \frac{1}{n - 1} \sum_{i=1}^{n} (x_i - \bar{x})^2, \qquad \text{Cov}(\mathbf{x}, \mathbf{y}) = \frac{1}{n - 1} \sum_{i=1}^{n} (x_i - \bar{x})(y_i - \bar{y})\]
+
+- The parallelisation strategy chains six kernels sequentially with =cudaDeviceSynchronize()= between dependent stages. Notice how =vectorSkewnessKurtosis= fuses both third and fourth standardised moments into a single pass so each thread only computes =(vector[idx] - mean) / std= once.
+- Watch out for four subtle bugs in this teaching pipeline that make excellent debugging practice if you harden the code for real datasets. First, =deviceMean= holds the raw sum on the GPU (only =*hostMean= was divided by =numElements=), yet =vectorStd= reads =*deviceMean= directly on the device instead of receiving =*hostMean= by value. Second, =vectorNormalization= overwrites =deviceVector= in place before skewness, kurtosis, variance, and covariance run (while =deviceNormalized= stays unpopulated). Third, =deviceKurtosis= is never copied back to =hostKurtosis=, and the final divisions by =numElements= (skewness and kurtosis) and =numElements - 1= (sample variance and covariance) are omitted before printing. Fourth, all scalar =atomicAdd= buffers should be zeroed with =cudaMemset= prior to launch.
+
+Source file [[file:cuda/08.vectorStatistics.cu][08.vectorStatistics.cu]]. Compile and run with =nvcc 08.vectorStatistics.cu -o vectorStatistics && ./vectorStatistics=.
+
+*CUDA C++*
+
+#+begin_src cpp
+// Include necessary libraries
+#include <ctime>
+#include <cstdlib>
+#include <iostream>
+#include <cuda_runtime.h>
+#include <device_launch_parameters.h>
+
+__global__ void vectorMean(const float *vector, float *mean, int numElements){
+    int idx = blockDim.x * blockIdx.x + threadIdx.x;
+    if (idx < numElements){
+        atomicAdd(mean, vector[idx]);
+    }
+}
+
+__global__ void vectorStd(const float *vector, float *std, float *mean, int numElements){
+    int idx = blockDim.x * blockIdx.x + threadIdx.x;
+    if (idx < numElements){
+        atomicAdd(std, pow(vector[idx] - *mean, 2));
+    }
+}
+
+__global__ void vectorNormalization(float *vector, float mean, float std, int numElements){
+    int idx = blockDim.x * blockIdx.x + threadIdx.x;
+    if (idx < numElements){
+        vector[idx] = (vector[idx] - mean) / std;
+    }
+}
+
+__global__ void vectorSkewnessKurtosis(const float *vector, float *skewness, float *kurtosis, float mean, float std, int numElements){
+    int idx = blockDim.x * blockIdx.x + threadIdx.x;
+    if (idx < numElements){
+        float standardized = (vector[idx] - mean) / std;
+        atomicAdd(skewness, pow(standardized, 3));
+        atomicAdd(kurtosis, pow(standardized, 4));
+    }
+}
+
+__global__ void vectorVariance(const float *vector, float *variance, float mean, int numElements){
+    int idx = blockDim.x * blockIdx.x + threadIdx.x;
+    if (idx < numElements){
+        atomicAdd(variance, pow(vector[idx] - mean, 2));
+    }
+}
+
+__global__ void vectorCovariance(const float *vectorX, const float *vectorY, float *covariance, float meanX, float meanY, int numElements){
+    int idx = blockDim.x * blockIdx.x + threadIdx.x;
+    if (idx < numElements){
+        atomicAdd(covariance, (vectorX[idx] - meanX) * (vectorY[idx] - meanY));
+    }
+}
+
+float randomFloat(int randMax = 1000){
+    return static_cast<float>(rand()) / static_cast<float>(randMax);
+}
+
+int main(){
+    srand(time(0));
+    int numElements = 300;
+    size_t size = numElements * sizeof(float);
+    float *hostVector, *deviceVector;
+    float *hostNormalized, *deviceNormalized;
+    float *hostMean, *deviceMean;
+    float *hostStd, *deviceStd;
+    float *hostSkewness, *deviceSkewness;
+    float *hostKurtosis, *deviceKurtosis;
+    float *hostVariance, *deviceVariance;
+    float *hostCovariance, *deviceCovariance;
+
+    hostVector = (float*) malloc(size);
+    hostNormalized = (float*) malloc(size);
+    hostMean = (float*) malloc(sizeof(float));
+    hostStd = (float*) malloc(sizeof(float));
+    hostSkewness = (float*) malloc(sizeof(float));
+    hostKurtosis = (float*) malloc(sizeof(float));
+    hostVariance = (float*) malloc(sizeof(float));
+    hostCovariance = (float*) malloc(sizeof(float));
+
+    // Initialise a random vector of distribution
+    for (int idx = 0; idx < numElements; idx++){
+        hostVector[idx] = randomFloat();
+    }
+
+    // Allocate device vector and variables
+    cudaMalloc((void**)&deviceVector, size);
+    cudaMalloc((void**)&deviceNormalized, size);
+    cudaMalloc((void**)&deviceMean, sizeof(float));
+    cudaMalloc((void**)&deviceStd, sizeof(float));
+    cudaMalloc((void**)&deviceSkewness, sizeof(float));
+    cudaMalloc((void**)&deviceKurtosis, sizeof(float));
+    cudaMalloc((void**)&deviceVariance, sizeof(float));
+    cudaMalloc((void**)&deviceCovariance, sizeof(float));
+
+    // Copy host vectors to device
+    cudaMemcpy(deviceVector, hostVector, size, cudaMemcpyHostToDevice);
+
+    // Define the number of threads per block and the number of blocks per grid
+    int threadsPerBlock = 256;
+    int blocksPerGrid = (numElements + threadsPerBlock - 1) / threadsPerBlock;
+
+    // Launch the vector mean kernel
+    vectorMean<<<blocksPerGrid, threadsPerBlock>>>(deviceVector, deviceMean, numElements);
+    cudaDeviceSynchronize();
+    cudaMemcpy(hostMean, deviceMean, sizeof(float), cudaMemcpyDeviceToHost);
+    *hostMean /= numElements;
+
+    // Launch the vector std kernel
+    vectorStd<<<blocksPerGrid, threadsPerBlock>>>(deviceVector, deviceStd, deviceMean, numElements);
+    cudaDeviceSynchronize();
+    cudaMemcpy(hostStd, deviceStd, sizeof(float), cudaMemcpyDeviceToHost);
+    *hostStd = sqrt(*hostStd / numElements);
+
+    // Launch the vector normalization kernel
+    vectorNormalization<<<blocksPerGrid, threadsPerBlock>>>(deviceVector, *hostMean, *hostStd, numElements);
+    cudaDeviceSynchronize();
+    cudaMemcpy(hostNormalized, deviceVector, size, cudaMemcpyDeviceToHost);
+
+    // Launch the vector skewness and kurtosis kernel
+    vectorSkewnessKurtosis<<<blocksPerGrid, threadsPerBlock>>>(deviceVector, deviceSkewness, deviceKurtosis, *hostMean, *hostStd, numElements);
+    cudaDeviceSynchronize();
+    cudaMemcpy(hostSkewness, deviceSkewness, sizeof(float), cudaMemcpyDeviceToHost);
+
+    // Launch the vector variance kernel
+    vectorVariance<<<blocksPerGrid, threadsPerBlock>>>(deviceVector, deviceVariance, *hostMean, numElements);
+    cudaDeviceSynchronize();
+    cudaMemcpy(hostVariance, deviceVariance, sizeof(float), cudaMemcpyDeviceToHost);
+
+    // Launch the vector covariance kernel
+    vectorCovariance<<<blocksPerGrid, threadsPerBlock>>>(deviceVector, deviceNormalized, deviceCovariance, *hostMean, *hostMean, numElements);
+    cudaDeviceSynchronize();
+    cudaMemcpy(hostCovariance, deviceCovariance, sizeof(float), cudaMemcpyDeviceToHost);
+
+    // Print the results
+    std::cout << "Mean: " << *hostMean << std::endl;
+    std::cout << "Standard Deviation: " << *hostStd << std::endl;
+    std::cout << "Skewness: " << *hostSkewness << std::endl;
+    std::cout << "Kurtosis: " << *hostKurtosis << std::endl;
+    std::cout << "Variance: " << *hostVariance << std::endl;
+    std::cout << "Covariance: " << *hostCovariance << std::endl;
+
+    // Free the memory allocated for host vectors
+    free(hostVector);
+    free(hostNormalized);
+    free(hostMean);
+    free(hostStd);
+    free(hostSkewness);
+    free(hostKurtosis);
+    free(hostVariance);
+    free(hostCovariance);
+
+    // Free the memory allocated for device vectors
+    cudaFree(deviceVector);
+    cudaFree(deviceNormalized);
+    cudaFree(deviceMean);
+    cudaFree(deviceStd);
+    cudaFree(deviceSkewness);
+    cudaFree(deviceKurtosis);
+    cudaFree(deviceVariance);
+    cudaFree(deviceCovariance);
+
+}
+#+end_src
+
+*CUDA Rust (cuda-oxide)*
+
+#+begin_src rust
+// src/main.rs — build and run with: cargo oxide run --release
+use cuda_core::{CudaContext, DeviceBuffer, LaunchConfig};
+use cuda_device::atomic::{AtomicOrdering, DeviceAtomicF32};
+use cuda_device::{DisjointSlice, cuda_module, kernel, thread};
+
+#[cuda_module]
+mod kernels {
+    use super::*;
+
+    #[kernel]
+    pub fn vector_mean(vector: &[f32], sum: &[DeviceAtomicF32]) {
+        let i = thread::index_1d().get();
+        if i < vector.len() {
+            sum[0].fetch_add(vector[i], AtomicOrdering::Relaxed);
+        }
+    }
+
+    #[kernel]
+    pub fn vector_std(vector: &[f32], sq_sum: &[DeviceAtomicF32], mean: f32) {
+        let i = thread::index_1d().get();
+        if i < vector.len() {
+            let diff = vector[i] - mean;
+            sq_sum[0].fetch_add(diff * diff, AtomicOrdering::Relaxed);
+        }
+    }
+
+    #[kernel]
+    pub fn vector_normalization(
+        vector: &[f32],
+        mut normalized: DisjointSlice<f32>,
+        mean: f32,
+        std_dev: f32,
+    ) {
+        let idx = thread::index_1d();
+        let i = idx.get();
+        if let Some(out) = normalized.get_mut(idx) {
+            *out = (vector[i] - mean) / std_dev;
+        }
+    }
+
+    #[kernel]
+    pub fn vector_skewness_kurtosis(
+        vector: &[f32],
+        skewness: &[DeviceAtomicF32],
+        kurtosis: &[DeviceAtomicF32],
+        mean: f32,
+        std_dev: f32,
+    ) {
+        let i = thread::index_1d().get();
+        if i < vector.len() {
+            let z = (vector[i] - mean) / std_dev;
+            let z2 = z * z;
+            skewness[0].fetch_add(z2 * z, AtomicOrdering::Relaxed);
+            kurtosis[0].fetch_add(z2 * z2, AtomicOrdering::Relaxed);
+        }
+    }
+
+    #[kernel]
+    pub fn vector_variance(vector: &[f32], variance: &[DeviceAtomicF32], mean: f32) {
+        let i = thread::index_1d().get();
+        if i < vector.len() {
+            let diff = vector[i] - mean;
+            variance[0].fetch_add(diff * diff, AtomicOrdering::Relaxed);
+        }
+    }
+
+    #[kernel]
+    pub fn vector_covariance(
+        vector_x: &[f32],
+        vector_y: &[f32],
+        covariance: &[DeviceAtomicF32],
+        mean_x: f32,
+        mean_y: f32,
+    ) {
+        let i = thread::index_1d().get();
+        if i < vector_x.len() {
+            covariance[0].fetch_add(
+                (vector_x[i] - mean_x) * (vector_y[i] - mean_y),
+                AtomicOrdering::Relaxed,
+            );
+        }
+    }
+}
+
+fn lcg_f32(state: &mut u64) -> f32 {
+    *state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+    ((*state >> 33) as f32) / (u32::MAX as f32)
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let n = 300usize;
+    let mut rng = 42u64;
+    let host_vector: Vec<f32> = (0..n).map(|_| lcg_f32(&mut rng)).collect();
+
+    let ctx = CudaContext::new(0)?;
+    let stream = ctx.default_stream();
+    let module = kernels::load(&ctx)?;
+    let cfg = LaunchConfig::for_num_elems(n as u32);
+
+    let d_vector = DeviceBuffer::from_host(&stream, &host_vector)?;
+    let mut d_normalized = DeviceBuffer::<f32>::zeroed(&stream, n)?;
+    let d_mean = DeviceBuffer::<f32>::zeroed(&stream, 1)?;
+    let d_std = DeviceBuffer::<f32>::zeroed(&stream, 1)?;
+    let d_skewness = DeviceBuffer::<f32>::zeroed(&stream, 1)?;
+    let d_kurtosis = DeviceBuffer::<f32>::zeroed(&stream, 1)?;
+    let d_variance = DeviceBuffer::<f32>::zeroed(&stream, 1)?;
+    let d_covariance = DeviceBuffer::<f32>::zeroed(&stream, 1)?;
+
+    unsafe { module.vector_mean(&stream, cfg, &d_vector, &d_mean)? };
+    let mean = d_mean.to_host_vec(&stream)?[0] / n as f32;
+
+    unsafe { module.vector_std(&stream, cfg, &d_vector, &d_std, mean)? };
+    let std_dev = (d_std.to_host_vec(&stream)?[0] / n as f32).sqrt();
+
+    unsafe {
+        module.vector_normalization(&stream, cfg, &d_vector, &mut d_normalized, mean, std_dev)?;
+        module.vector_skewness_kurtosis(&stream, cfg, &d_vector, &d_skewness, &d_kurtosis, mean, std_dev)?;
+        module.vector_variance(&stream, cfg, &d_vector, &d_variance, mean)?;
+        module.vector_covariance(&stream, cfg, &d_vector, &d_normalized, &d_covariance, mean, 0.0)?;
+    }
+
+    let skewness = d_skewness.to_host_vec(&stream)?[0] / n as f32;
+    let kurtosis = d_kurtosis.to_host_vec(&stream)?[0] / n as f32;
+    let variance = d_variance.to_host_vec(&stream)?[0] / (n - 1) as f32;
+    let covariance = d_covariance.to_host_vec(&stream)?[0] / (n - 1) as f32;
+
+    println!("Mean: {mean}");
+    println!("Standard Deviation: {std_dev}");
+    println!("Skewness: {skewness}");
+    println!("Kurtosis: {kurtosis}");
+    println!("Variance: {variance}");
+    println!("Covariance: {covariance}");
+    Ok(())
+}
+#+end_src
+
+** 09. Fitting a Gaussian Distribution
+:PROPERTIES:
+:CUSTOM_ID: 09-fitting-a-gaussian-distribution
+:END:
+- The Gaussian (bell-curve) function models countless natural and statistical phenomena, scaled by a peak amplitude \(A\), centred at mean \(\mu\), and given width by standard deviation \(\sigma\),
+
+\[f(x) = A \exp\!\left(-\frac{(x - \mu)^2}{2\sigma^2}\right)\]
+
+- Do not confuse this general unnormalised Gaussian curve with the standard normal probability density function \(\frac{1}{\sqrt{2\pi}} \exp(-x^2 / 2)\), which is the special case with \(\mu = 0\), \(\sigma = 1\), and total area normalised to \(1\). Here the peak height \(A\) is taken from the vector's own maximum value.
+- This tutorial stitches together building blocks from earlier files into a complete four-kernel pipeline. Three reduction kernels (=vectorMean=, =vectorStd=, and the =atomicCAS=-based =vectorMax=) summarise the dataset, and then an embarrassingly parallel map kernel (=vectorGaussian=) evaluates the Gaussian curve at every point simultaneously.
+- Watch out for the same device-side mean caveat seen in Tutorial 08 (=vectorStd= receives =deviceMean=, which still holds the raw sum before host division, so passing =*hostMean= by value gives the true standard deviation, and zeroing the scalar buffers with =cudaMemset= prevents stale memory). Inside =vectorGaussian=, replacing =pow(x, 2)= with =diff * diff= and precomputing =-1.0f / (2.0f * std * std)= once on the host also trims expensive floating-point instructions from every thread.
+
+Source file [[file:cuda/09.vectorGaussian.cu][09.vectorGaussian.cu]]. Compile and run with =nvcc 09.vectorGaussian.cu -o vectorGaussian && ./vectorGaussian=.
+
+*CUDA C++*
+
+#+begin_src cpp
+// Include necessary libraries
+#include <ctime>
+#include <cstdlib>
+#include <iostream>
+#include <cuda_runtime.h>
+#include <device_launch_parameters.h>
+
+__global__ void vectorMean(const float *vector, float *mean, int numElements){
+    int idx = blockDim.x * blockIdx.x + threadIdx.x;
+    if (idx < numElements){
+        atomicAdd(mean, vector[idx]);
+    }
+}
+
+__global__ void vectorStd(const float *vector, float *std, float *mean, int numElements){
+    int idx = blockDim.x * blockIdx.x + threadIdx.x;
+    if (idx < numElements){
+        atomicAdd(std, pow(vector[idx] - *mean, 2));
+    }
+}
+
+__device__ float atomicMax(float* address, float val)
+{
+    int* address_as_i = (int*) address;
+    int old = *address_as_i, assumed;
+    do {
+        assumed = old;
+        old = ::atomicCAS(address_as_i, assumed,
+            __float_as_int(::fmaxf(val, __int_as_float(assumed))));
+    } while (assumed != old);
+    return __int_as_float(old);
+}
+
+__global__ void vectorMax(const float *vector, float *max, int numElements){
+    int idx = blockDim.x * blockIdx.x + threadIdx.x;
+    if (idx < numElements){
+        atomicMax(max, vector[idx]);
+    }
+}
+
+__global__ void vectorGaussian(const float *vector, 
+                          float *gaussian, 
+                          int numElements, 
+                          float mean, 
+                          float std, 
+                          float max){
+
+    int idx = blockDim.x * blockIdx.x + threadIdx.x;
+    if (idx < numElements){
+        gaussian[idx] = max * exp(-pow(vector[idx] - mean, 2) / (2 * pow(std, 2)));
+    }
+}
+
+float randomFloat(int randMax = 1000){
+    return static_cast<float>(rand()) / static_cast<float>(randMax);
+}
+
+int main(){
+    srand(time(0));
+    int numElements = 300;
+    size_t size = numElements * sizeof(float);
+    float *hostVector, *deviceVector;
+    float *hostMean, *deviceMean;
+    float *hostStd, *deviceStd;
+    float *hostMax, *deviceMax;
+    float *hostGaussian, *deviceGaussian;
+
+    hostVector = (float*) malloc(size);
+    hostMean = (float*) malloc(sizeof(float));
+    hostStd = (float*) malloc(sizeof(float));
+    hostMax = (float*) malloc(sizeof(float));
+    hostGaussian = (float*) malloc(size);
+
+    // Initialise a random vector of distribution
+    for (int idx = 0; idx < numElements; idx++){
+        hostVector[idx] = randomFloat();
+    }
+
+    // Allocate device vector and variables
+    cudaMalloc((void**)&deviceVector, size);
+    cudaMalloc((void**)&deviceMean, sizeof(float));
+    cudaMalloc((void**)&deviceStd, sizeof(float));
+    cudaMalloc((void**)&deviceMax, sizeof(float));
+    cudaMalloc((void**)&deviceGaussian, size);
+
+    // Copy host vectors to device
+    cudaMemcpy(deviceVector, hostVector, size, cudaMemcpyHostToDevice);
+
+    // Define the number of threads per block and the number of blocks per grid
+    int threadsPerBlock = 256;
+    int blocksPerGrid = (numElements + threadsPerBlock - 1) / threadsPerBlock;
+
+    // Launch the vector mean kernel
+    vectorMean<<<blocksPerGrid, threadsPerBlock>>>(deviceVector, deviceMean, numElements);
+    cudaDeviceSynchronize();
+    cudaMemcpy(hostMean, deviceMean, sizeof(float), cudaMemcpyDeviceToHost);
+    *hostMean /= numElements;
+
+    // Launch the vector std kernel
+    vectorStd<<<blocksPerGrid, threadsPerBlock>>>(deviceVector, deviceStd, deviceMean, numElements);
+    cudaDeviceSynchronize();
+    cudaMemcpy(hostStd, deviceStd, sizeof(float), cudaMemcpyDeviceToHost);
+    *hostStd = sqrt(*hostStd / numElements);
+
+    // Launch the vector max kernel
+    vectorMax<<<blocksPerGrid, threadsPerBlock>>>(deviceVector, deviceMax, numElements);
+    cudaDeviceSynchronize();
+    cudaMemcpy(hostMax, deviceMax, sizeof(float), cudaMemcpyDeviceToHost);
+
+    // Launch the vector gaussian kernel
+    vectorGaussian<<<blocksPerGrid, threadsPerBlock>>>(
+        deviceVector, 
+        deviceGaussian, 
+        numElements, 
+        *hostMean, 
+        *hostStd, 
+        *hostMax
+        );
+
+    // Copy the result from device to host
+    cudaMemcpy(hostGaussian, deviceGaussian, size, cudaMemcpyDeviceToHost);
+
+    // Print the results of the Gaussian function
+    for (int idx = 0; idx < numElements; idx++){
+        std::cout << "Gaussian function value at x = " << hostVector[idx] << ": " << hostGaussian[idx] << std::endl;
+    }
+
+    // Free the memory allocated for host vectors
+    free(hostVector);
+    free(hostMean);
+    free(hostStd);
+    free(hostMax);
+    free(hostGaussian);
+
+    // Free the memory allocated for device vectors
+    cudaFree(deviceVector);
+    cudaFree(deviceMean);
+    cudaFree(deviceStd);
+    cudaFree(deviceMax);
+    cudaFree(deviceGaussian);
+}
+#+end_src
+
+*CUDA Rust (cuda-oxide)*
+
+#+begin_src rust
+// src/main.rs — build and run with: cargo oxide run --release
+use cuda_core::{CudaContext, DeviceBuffer, LaunchConfig};
+use cuda_device::atomic::{AtomicOrdering, DeviceAtomicF32, DeviceAtomicU32};
+use cuda_device::{DisjointSlice, cuda_module, kernel, thread};
+
+#[cuda_module]
+mod kernels {
+    use super::*;
+
+    #[kernel]
+    pub fn vector_mean(vector: &[f32], sum: &[DeviceAtomicF32]) {
+        let i = thread::index_1d().get();
+        if i < vector.len() {
+            sum[0].fetch_add(vector[i], AtomicOrdering::Relaxed);
+        }
+    }
+
+    #[kernel]
+    pub fn vector_std(vector: &[f32], sq_sum: &[DeviceAtomicF32], mean: f32) {
+        let i = thread::index_1d().get();
+        if i < vector.len() {
+            let diff = vector[i] - mean;
+            sq_sum[0].fetch_add(diff * diff, AtomicOrdering::Relaxed);
+        }
+    }
+
+    #[kernel]
+    pub fn vector_max(vector: &[f32], max_bits: &[DeviceAtomicU32]) {
+        let i = thread::index_1d().get();
+        if i < vector.len() {
+            let val = vector[i];
+            let mut old = max_bits[0].load(AtomicOrdering::Relaxed);
+            loop {
+                if val <= f32::from_bits(old) {
+                    break;
+                }
+                match max_bits[0].compare_exchange_weak(
+                    old,
+                    val.to_bits(),
+                    AtomicOrdering::Relaxed,
+                    AtomicOrdering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => old = actual,
+                }
+            }
+        }
+    }
+
+    #[kernel]
+    pub fn vector_gaussian(
+        vector: &[f32],
+        mut gaussian: DisjointSlice<f32>,
+        mean: f32,
+        inv_two_var: f32,
+        amplitude: f32,
+    ) {
+        let idx = thread::index_1d();
+        let i = idx.get();
+        if let Some(out) = gaussian.get_mut(idx) {
+            let diff = vector[i] - mean;
+            *out = amplitude * (-diff * diff * inv_two_var).exp();
+        }
+    }
+}
+
+fn lcg_f32(state: &mut u64) -> f32 {
+    *state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+    ((*state >> 33) as f32) / (u32::MAX as f32)
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let n = 300usize;
+    let mut rng = 42u64;
+    let host_vector: Vec<f32> = (0..n).map(|_| lcg_f32(&mut rng)).collect();
+
+    let ctx = CudaContext::new(0)?;
+    let stream = ctx.default_stream();
+    let module = kernels::load(&ctx)?;
+    let cfg = LaunchConfig::for_num_elems(n as u32);
+
+    let d_vector = DeviceBuffer::from_host(&stream, &host_vector)?;
+    let d_mean = DeviceBuffer::<f32>::zeroed(&stream, 1)?;
+    let d_std = DeviceBuffer::<f32>::zeroed(&stream, 1)?;
+    let d_max = DeviceBuffer::from_host(&stream, &[f32::NEG_INFINITY.to_bits()])?;
+    let mut d_gaussian = DeviceBuffer::<f32>::zeroed(&stream, n)?;
+
+    unsafe { module.vector_mean(&stream, cfg, &d_vector, &d_mean)? };
+    let mean = d_mean.to_host_vec(&stream)?[0] / n as f32;
+
+    unsafe { module.vector_std(&stream, cfg, &d_vector, &d_std, mean)? };
+    let std_dev = (d_std.to_host_vec(&stream)?[0] / n as f32).sqrt();
+
+    unsafe { module.vector_max(&stream, cfg, &d_vector, &d_max)? };
+    let max_val = f32::from_bits(d_max.to_host_vec(&stream)?[0]);
+
+    let inv_two_var = 1.0 / (2.0 * std_dev * std_dev);
+    unsafe {
+        module.vector_gaussian(&stream, cfg, &d_vector, &mut d_gaussian, mean, inv_two_var, max_val)?;
+    }
+
+    let host_gaussian = d_gaussian.to_host_vec(&stream)?;
+    for i in 0..n {
+        println!("Gaussian function value at x = {}: {}", host_vector[i], host_gaussian[i]);
+    }
+    Ok(())
+}
+#+end_src
+
+** 10. Parallel Numerical Calculus
+:PROPERTIES:
+:CUSTOM_ID: 10-parallel-numerical-calculus
+:END:
+- The final tutorial moves from linear algebra and statistics into parallel numerical calculus, evaluating four classic operations over 1,000 samples of \(f(x_i) = \sin(i h)\) with grid spacing \(h = 0.01\).
+- *Central finite-difference derivative* approximates the tangent slope at each interior point using both immediate neighbours \(x + h\) and \(x - h\), becoming more accurate as \(h \to 0\). Feeding the derivative output back into the same kernel yields second and higher-order derivatives,
+
+\[f'(x) \approx \frac{f(x + h) - f(x - h)}{2h}\]
+
+- *Trapezoidal local integral* estimates the area of each narrow strip of width \(h\) beneath the curve between \(x - h\) and \(x\),
+
+\[\int_{x - h}^{x} f(t) \, dt \approx h \cdot \frac{f(x - h) + f(x)}{2}\]
+
+- *First-order linearisation* approximates a nonlinear function near a base point \(x_0\) with its tangent line, which is accurate whenever \(x\) stays close to \(x_0\),
+
+\[f(x) \approx f(x_0) + f'(x_0)(x - x_0)\]
+
+- *Newton-Raphson root finding* iterates toward a zero where a function crosses the \(x\)-axis. Here each thread runs 10 iterations solving \(\sin(x) - x = 0\) via
+
+\[x_{k+1} = x_k - \frac{\sin(x_k) - x_k}{\cos(x_k) - 1}\]
+
+Applying Newton-Raphson to a function's derivative \(f'(x) = 0\) locates stationary points (local minima and maxima), bridging numerical calculus directly to second-order optimisation.
+
+- The parallelisation introduces *1D stencil* memory access (=input[idx - 1]=, =input[idx]=, =input[idx + 1]=) alongside independent per-thread iterative loops. Because stencil kernels read neighbours on either side, the guard tightens to =if (idx > 0 && idx < numElements - 1)= so boundary threads never read out of bounds.
+- Watch out for four practical nuances when extending these kernels. First, indices =0= and =numElements - 1= are skipped by the interior stencil guard, so those boundary slots stay uninitialised unless handled with one-sided forward and backward differences. Second, =calculateIntegral= outputs each individual trapezoidal slice rather than the cumulative definite integral (summing all strips requires a parallel reduction or a prefix sum scan). Third, =calculateLinearization= currently sets =x0 = idx * h=, which makes =(x0 - idx * h)= zero; evaluate at a shifted query point \(x \neq x_0\) to see the linear approximation in action. Fourth, in =calculateNewtonRaphson=, \(\cos(x_0) - 1\) approaches \(0\) near \(x_0 = 0\), so production solvers check for a tiny denominator before dividing (and remember to free =hostOutputNewtonRaphson= and =deviceOutputNewtonRaphson= at shutdown).
+
+Source file [[file:cuda/10.vectorCalculus.cu][10.vectorCalculus.cu]]. Compile and run with =nvcc 10.vectorCalculus.cu -o vectorCalculus && ./vectorCalculus=.
+
+*CUDA C++*
+
+#+begin_src cpp
+#include <iostream>
+#include <cmath>
+#include <cuda_runtime.h>
+
+__global__ void calculateDerivative(float* input, float* output, float h, int numElements) {
+    int idx = blockDim.x * blockIdx.x + threadIdx.x;
+    if (idx > 0 && idx < numElements - 1) {
+        output[idx] = (input[idx + 1] - input[idx - 1]) / (2 * h);
+    }
+}
+
+__global__ void calculateIntegral(float* input, float* output, float h, int numElements) {
+    int idx = blockDim.x * blockIdx.x + threadIdx.x;
+    if (idx > 0 && idx < numElements - 1) {
+        output[idx] = h * (input[idx - 1] + input[idx]) / 2;
+    }
+}
+
+__global__ void calculateLinearization(float* input, float* derivative, float* output, float h, int numElements) {
+    int idx = blockDim.x * blockIdx.x + threadIdx.x;
+    if (idx > 0 && idx < numElements - 1) {
+        float x0 = idx * h;
+        output[idx] = input[idx] + derivative[idx] * (x0 - idx * h);
+    }
+}
+
+__global__ void calculateNewtonRaphson(float* input, float* output, float h, int numElements) {
+    int idx = blockDim.x * blockIdx.x + threadIdx.x;
+    if (idx > 0 && idx < numElements - 1) {
+        float x0 = input[idx];
+        for (int i = 0; i < 10; i++) { // Perform 10 iterations
+            x0 = x0 - (sinf(x0) - x0) / (cosf(x0) - 1);
+        }
+        output[idx] = x0;
+    }
+}
+
+int main() {
+    int numElements = 1000;
+    float h = 0.01f;
+    size_t size = numElements * sizeof(float);
+
+    float* hostInput = (float*)malloc(size);
+    float* hostOutputDerivative = (float*)malloc(size);
+    float* hostOutputIntegral = (float*)malloc(size);
+    float* hostOutputLinearization = (float*)malloc(size);
+    float* hostOutputNewtonRaphson = (float*)malloc(size);
+
+    for (int i = 0; i < numElements; i++) {
+        hostInput[i] = sinf(i * h);
+    }
+
+    float* deviceInput;
+    float* deviceOutputDerivative;
+    float* deviceOutputIntegral;
+    float* deviceOutputLinearization;
+    float* deviceOutputNewtonRaphson;
+
+    cudaMalloc((void**)&deviceInput, size);
+    cudaMalloc((void**)&deviceOutputDerivative, size);
+    cudaMalloc((void**)&deviceOutputIntegral, size);
+    cudaMalloc((void**)&deviceOutputLinearization, size);
+    cudaMalloc((void**)&deviceOutputNewtonRaphson, size);
+
+    cudaMemcpy(deviceInput, hostInput, size, cudaMemcpyHostToDevice);
+
+    int threadsPerBlock = 256;
+    int blocksPerGrid = (numElements + threadsPerBlock - 1) / threadsPerBlock;
+
+    calculateDerivative<<<blocksPerGrid, threadsPerBlock>>>(deviceInput, deviceOutputDerivative, h, numElements);
+    calculateIntegral<<<blocksPerGrid, threadsPerBlock>>>(deviceInput, deviceOutputIntegral, h, numElements);
+    calculateLinearization<<<blocksPerGrid, threadsPerBlock>>>(deviceInput, deviceOutputDerivative, deviceOutputLinearization, h, numElements);
+    calculateNewtonRaphson<<<blocksPerGrid, threadsPerBlock>>>(deviceInput, deviceOutputNewtonRaphson, h, numElements);
+
+    cudaMemcpy(hostOutputDerivative, deviceOutputDerivative, size, cudaMemcpyDeviceToHost);
+    cudaMemcpy(hostOutputIntegral, deviceOutputIntegral, size, cudaMemcpyDeviceToHost);
+    cudaMemcpy(hostOutputLinearization, deviceOutputLinearization, size, cudaMemcpyDeviceToHost);
+    cudaMemcpy(hostOutputNewtonRaphson, deviceOutputNewtonRaphson, size, cudaMemcpyDeviceToHost);
+
+    // Print some values for verification
+    for (int i = 0; i < 10; i++) {
+        std::cout << "Sine Output: " << hostInput[i] << std::endl;
+        std::cout << "Derivative: " << hostOutputDerivative[i] << std::endl;
+        std::cout << "Integral: " << hostOutputIntegral[i] << std::endl;
+        std::cout << "Linearization: " << hostOutputLinearization[i] << std::endl;
+        std::cout << "Newton-Raphson: " << hostOutputNewtonRaphson[i] << "\n" << std::endl;
+
+    }
+
+    free(hostInput);
+    free(hostOutputDerivative);
+    free(hostOutputIntegral);
+    free(hostOutputLinearization);
+
+    cudaFree(deviceInput);
+    cudaFree(deviceOutputDerivative);
+    cudaFree(deviceOutputIntegral);
+    cudaFree(deviceOutputLinearization);
+
+    return 0;
+}
+#+end_src
+
+*CUDA Rust (cuda-oxide)*
+
+#+begin_src rust
+// src/main.rs — build and run with: cargo oxide run --release
+use cuda_core::{CudaContext, DeviceBuffer, LaunchConfig};
+use cuda_device::{DisjointSlice, cuda_module, kernel, thread};
+
+#[cuda_module]
+mod kernels {
+    use super::*;
+
+    #[kernel]
+    pub fn calculate_derivative(input: &[f32], mut output: DisjointSlice<f32>, h: f32) {
+        let idx = thread::index_1d();
+        let i = idx.get();
+        if i > 0 && i + 1 < input.len() {
+            if let Some(out) = output.get_mut(idx) {
+                *out = (input[i + 1] - input[i - 1]) / (2.0 * h);
+            }
+        }
+    }
+
+    #[kernel]
+    pub fn calculate_integral(input: &[f32], mut output: DisjointSlice<f32>, h: f32) {
+        let idx = thread::index_1d();
+        let i = idx.get();
+        if i > 0 && i + 1 < input.len() {
+            if let Some(out) = output.get_mut(idx) {
+                *out = h * (input[i - 1] + input[i]) * 0.5;
+            }
+        }
+    }
+
+    #[kernel]
+    pub fn calculate_linearization(
+        input: &[f32],
+        derivative: &[f32],
+        mut output: DisjointSlice<f32>,
+        h: f32,
+    ) {
+        let idx = thread::index_1d();
+        let i = idx.get();
+        if i > 0 && i + 1 < input.len() {
+            if let Some(out) = output.get_mut(idx) {
+                let x0 = i as f32 * h;
+                *out = input[i] + derivative[i] * (x0 - i as f32 * h);
+            }
+        }
+    }
+
+    #[kernel]
+    pub fn calculate_newton_raphson(input: &[f32], mut output: DisjointSlice<f32>) {
+        let idx = thread::index_1d();
+        let i = idx.get();
+        if i > 0 && i + 1 < input.len() {
+            if let Some(out) = output.get_mut(idx) {
+                let mut x0 = input[i];
+                for _ in 0..10 {
+                    x0 = x0 - (x0.sin() - x0) / (x0.cos() - 1.0);
+                }
+                *out = x0;
+            }
+        }
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let n = 1000usize;
+    let h = 0.01f32;
+    let host_input: Vec<f32> = (0..n).map(|i| (i as f32 * h).sin()).collect();
+
+    let ctx = CudaContext::new(0)?;
+    let stream = ctx.default_stream();
+    let module = kernels::load(&ctx)?;
+    let cfg = LaunchConfig::for_num_elems(n as u32);
+
+    let d_input = DeviceBuffer::from_host(&stream, &host_input)?;
+    let mut d_deriv = DeviceBuffer::<f32>::zeroed(&stream, n)?;
+    let mut d_integ = DeviceBuffer::<f32>::zeroed(&stream, n)?;
+    let mut d_lin = DeviceBuffer::<f32>::zeroed(&stream, n)?;
+    let mut d_nr = DeviceBuffer::<f32>::zeroed(&stream, n)?;
+
+    unsafe {
+        module.calculate_derivative(&stream, cfg, &d_input, &mut d_deriv, h)?;
+        module.calculate_integral(&stream, cfg, &d_input, &mut d_integ, h)?;
+        module.calculate_linearization(&stream, cfg, &d_input, &d_deriv, &mut d_lin, h)?;
+        module.calculate_newton_raphson(&stream, cfg, &d_input, &mut d_nr)?;
+    }
+
+    let h_deriv = d_deriv.to_host_vec(&stream)?;
+    let h_integ = d_integ.to_host_vec(&stream)?;
+    let h_lin = d_lin.to_host_vec(&stream)?;
+    let h_nr = d_nr.to_host_vec(&stream)?;
+
+    for i in 0..10 {
+        println!("Sine Output: {}", host_input[i]);
+        println!("Derivative: {}", h_deriv[i]);
+        println!("Integral: {}", h_integ[i]);
+        println!("Linearization: {}", h_lin[i]);
+        println!("Newton-Raphson: {}
+", h_nr[i]);
+    }
+    Ok(())
+}
+#+end_src
+
+** Take-Home
+:PROPERTIES:
+:CUSTOM_ID: take-home
+:END:
+- *Three core parallel patterns cover most of scientific computing.* Element-wise maps (Tutorials 01, 02, and 09), scalar reductions (Tutorials 03 through 08), and 1D neighbour stencils (Tutorial 10) form the backbone of linear algebra, statistics, and numerical solvers on GPUs.
+- *Always guard thread bounds and initialise reduction targets.* Ceiling-divided grids routinely spawn extra trailing threads, and =cudaMalloc= leaves device memory uninitialised, so pairing =if (idx < numElements)= with =cudaMemset= before any atomic accumulation prevents silent corruption.
+- *Atomics guarantee correctness, while shared-memory reductions deliver speed.* =atomicAdd= and =atomicCAS= loops (for floating-point =atomicMax=) eliminate race conditions with minimal code, whereas production kernels reduce partial results inside =__shared__= memory (or warp shuffles) first to avoid global memory contention.
+- *Balance modular kernels against launch and bandwidth overhead.* Breaking cosine similarity, Pearson correlation, and descriptive statistics into small kernels keeps the code readable, while fusing passes over the same arrays cuts global memory reads and kernel launch latency in performance-critical workloads.
+- *Keep scalar \(O(1)\) finishing steps on the CPU.* Letting the GPU crush the \(O(n)\) parallel work and returning tiny scalars for final roots, divisions, or scaling avoids unnecessary single-thread kernel launches.

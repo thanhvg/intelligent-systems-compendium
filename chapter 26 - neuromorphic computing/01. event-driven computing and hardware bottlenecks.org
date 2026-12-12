@@ -1,0 +1,557 @@
+* Event-Driven Computing and Hardware Bottlenecks
+:PROPERTIES:
+:CUSTOM_ID: event-driven-computing-and-hardware-bottlenecks
+:END:
+/Modern frontier AI models consume megawatts of electricity across liquid-cooled GPU clusters, while the human brain runs continuous multimodal perception, language, and motor control on roughly twenty watts. This section uncovers the physical hardware bottlenecks behind that energy gap and shows how co-located memory, sparse asynchronous events, Address-Event Representation routing, and accumulate-only arithmetic lay the foundation for neuromorphic computing./
+
+** The Twenty-Watt Puzzle
+:PROPERTIES:
+:CUSTOM_ID: the-twenty-watt-puzzle
+:END:
+- Walk into a modern AI data centre and you will feel the heat before you hear the fans. A single flagship GPU draws between 300 and 700 watts under load, and training or serving a frontier model chains thousands of those accelerators together into a power budget that rivals a small town. Now pause and touch your own forehead. Inside your skull sits a biological computer containing roughly 86 billion neurons and hundreds of trillions of synapses, solving real-time vision, fluent conversation, balance, and continuous learning on around *20 watts*, less power than a dim desk lamp.
+
+- In Chapter 12 we introduced that twenty-watt gap from a neuroscience perspective, and in Chapter 19 we dissected how GPUs achieve immense floating-point throughput using SIMT warps, tensor cores, and deep cache hierarchies. Putting those two chapters side by side raises a sharp engineering question. If silicon transistors switch roughly a million times faster than biological ion channels, why does silicon burn thousands of times more energy per cognitive task than wet biological tissue?
+
+- The answer has almost nothing to do with transistors being slow or inefficient at arithmetic. In fact, modern nanoscale transistors multiply numbers at astonishingly low energy. The real culprit is *architecture*, specifically how conventional computers separate memory from computation and force every circuit to march in lockstep to a global clock even when nothing interesting is happening.
+
+** The Von Neumann Memory Wall
+:PROPERTIES:
+:CUSTOM_ID: the-von-neumann-memory-wall
+:END:
+- Imagine hiring the fastest Michelin-starred chef in the world, then placing their kitchen stove on the ground floor while locking every single spice jar, knife, and vegetable inside a pantry two miles away down a narrow cobbled lane. Every time the chef wants to chop one carrot, they sprint two miles to fetch it, chop it in half a second, and sprint two miles back to put the bowl away. Their knife skills barely matter anymore, because 99% of their energy and time vanish into running back and forth.
+
+- That kitchen layout is the *von Neumann architecture*, the classic blueprint powering nearly every CPU and GPU built since the 1940s. Program instructions, neural network weights \(W\), and intermediate activations \(X\) live in large off-chip memory pools such as DRAM or High Bandwidth Memory (HBM), while the arithmetic logic units (ALUs) and tensor cores sit on a separate compute die. On every layer of a deep neural network, gigabytes of parameters must be dragged across long metallic wires, processed in a tiny burst of arithmetic, and pushed back across the bus.
+
+- Semiconductor physicist Mark Horowitz quantified this energy hierarchy in a landmark 45 nm CMOS breakdown that still captures the fundamental physics of modern chips (even at 3 nm, wire capacitance shrinks far more slowly than transistor switching energy). Reading a 32-bit number from tiny local registers or nearby *SRAM* costs roughly \(5\text{ to }50\,\text{pJ}\) (picojoules). Performing a 32-bit floating-point multiply-accumulate (*MAC*) costs only about \(4.6\,\text{pJ}\). Fetching that exact same 32-bit number from off-chip *DRAM*, however, burns roughly \(640\,\text{pJ}\) and can climb into the nanojoule range once package interconnects and HBM stacks are counted.
+
+- We can write the total dynamic energy of evaluating a single neural network layer with \(N_{\text{op}}\) arithmetic operations and \(N_{\text{mem}}\) memory fetches as a clean sum.
+
+\[E_{\text{total}} = N_{\text{mem}}\, E_{\text{mem}} + N_{\text{op}}\, E_{\text{op}}\]
+
+- Recall *arithmetic intensity* from Chapter 19, defined as the ratio \(I = N_{\text{op}} / N_{\text{mem}}\) measuring how many operations we squeeze out of each fetched byte. Whenever \(E_{\text{mem}} \gg E_{\text{op}}\) (often by a factor of 100 to 1,000), a low-batch inference pass becomes completely *memory-bound*. Even if arithmetic suddenly became free (\(E_{\text{op}} = 0\)), the chip's electricity bill would barely budge. This physical barrier is known as the *von Neumann memory wall*.
+
+[[../images/von_neumann_vs_neuromorphic.svg]]
+
+** Synchronous Clocks Versus Event-Driven Silence
+:PROPERTIES:
+:CUSTOM_ID: synchronous-clocks-versus-event-driven-silence
+:END:
+- Memory movement is only half the story. The second silent energy drain comes from *synchronous, frame-based timing*. Picture a security guard hired to protect a 10,000-room hotel at midnight. Under a synchronous policy, a loud bell rings every ten milliseconds and the guard sprints through all 10,000 rooms, checking every door and recording "empty, empty, empty" ten thousand times in a row even when every guest is fast asleep.
+
+- Standard deep learning hardware behaves like that exhausted guard. A video camera captures 30 or 60 full frames per second, transmitting millions of static background pixels over and over even when only a single bird flutters across the corner of the sky. Inside the GPU, a chip-wide *global clock tree* ticks billions of times per second, driving dense matrix multiplications \(Y = W X\) across every single row and column. Even when ReLU sparsity leaves half of \(X\) equal to zero, synchronous dense hardware still fetches the weights and clocks the registers unless specialised sparse formats are engineered around it.
+
+- In digital CMOS silicon, the dynamic power burned by switching transistors follows a classic physical law.
+
+\[P_{\text{dyn}} = \alpha \, C \, V^2 \, f\]
+
+- Every factor in this equation tells an intuitive story. Here \(C\) is the effective capacitance of the wires and gates being charged, \(V\) is the supply voltage, \(f\) is the clock frequency, and \(\alpha \in [0, 1]\) is the *activity factor*, meaning the fraction of circuits actually toggling on a given cycle. Keeping a global clock running forces clock-distribution networks to toggle every single cycle (\(\alpha = 1\) on the clock tree), wasting steady baseline power even during quiet stretches.
+
+- Biological nervous systems flip this entire paradigm upside down through *asynchronous, event-driven computing*. Instead of marching to a central metronome, each neuron sits quietly at rest, spending almost no dynamic energy (\(\alpha \approx 0\)) while its inputs stay steady. Only when incoming changes push its internal state across a meaningful threshold does it emit a sharp binary pulse (a *spike*) and wake up the handful of downstream neighbours wired to it. Like motion-activated hallway lights that snap on only when footsteps pass by, power consumption scales directly with the *rate of novel information* rather than with raw clock speed.
+
+** Co-Locating Memory Beside Compute
+:PROPERTIES:
+:CUSTOM_ID: co-locating-memory-beside-compute
+:END:
+- How does biological tissue smash the von Neumann memory wall completely? Think of a workshop filled with thousands of artisans where each craftsperson wears a tool belt holding the exact chisels and wrenches they personally need. Nobody queues at a central supply depot across town because memory and labour sit in the exact same square millimetre.
+
+- In the brain, every *chemical synapse* simultaneously stores the weight (through receptor density and vesicle release probability) and executes the computation (gating ion flow directly into the local dendrite). Zero synaptic weights ever travel down a memory bus.
+
+- *Neuromorphic hardware* translates this principle directly into silicon by abandoning monolithic off-chip memory in favour of a tiled mesh of tiny *neurosynaptic cores*. Each core houses a compact bank of local *SRAM* (or emerging non-volatile memory such as resistive RAM, phase-change memory, or magnetic RAM) parked physically millimetres or micrometres away from its digital or mixed-signal neuron circuits.
+
+- Because every weight stays permanently pinned inside the core that uses it, inference never drags gigabytes of parameters across a wide off-chip HBM channel. The chip trades the infinite flexibility of general-purpose DRAM (where any model of arbitrary size can be streamed in piece by piece) for extreme spatial locality and orders-of-magnitude lower energy per synaptic event.
+
+** Address-Event Representation and Sparse Routing
+:PROPERTIES:
+:CUSTOM_ID: address-event-representation-and-sparse-routing
+:END:
+- Co-locating weights inside local cores solves memory movement, yet immediately creates a tricky wiring puzzle. A real human cortical neuron connects to roughly 1,000 to 10,000 other neurons through lush three-dimensional bundles of axons. Silicon chips, by contrast, are nearly flat two-dimensional sandwiches with only a dozen thin metal routing layers. Trying to lay dedicated copper wires directly from every neuron on a million-neuron chip to thousands of targets would turn the entire wafer into an impossible knot of metal before you placed a single transistor.
+
+- Picture how modern postal systems and the internet solved the exact same scaling nightmare. Instead of stringing a private telegraph wire from your house to every friend in the country, everybody shares a few fast trunk roads and only drops a compact addressed envelope into the postbox when they actually have a message to send.
+
+- Neuromorphic engineers invented the silicon equivalent of that postal network in the early 1990s, called *Address-Event Representation (AER)*. Because silicon wires switch in nanoseconds while biological and neuromorphic neurons fire at modest rates (often tens to hundreds of hertz), a single shared digital bus can effortlessly time-multiplex thousands of sparse neurons without congestion.
+
+- Whenever neuron \(i\) fires a spike, a lightweight arbiter assigns it access to the shared routing fabric and injects a tiny *AER packet* carrying three crisp fields.
+
+\[e_k = (a_k,\, p_k,\, t_k)\]
+
+- Here \(a_k\) is the unique digital *address* (ID) of the firing neuron (or pixel coordinates \((x, y)\) in an event camera), \(p_k \in \{-1, +1\}\) is an optional *polarity* bit indicating an excitatory/ON or inhibitory/OFF event, and \(t_k\) is the *timestamp* (often represented implicitly by the exact instant the packet arrives on an asynchronous wire, without even needing extra bits).
+
+- When that packet lands at a destination core, the core looks up \(a_k\) in its local synaptic SRAM table, fetches only the weights belonging to that single firing sender, and updates only its connected postsynaptic neurons. If no neuron spikes during a quiet millisecond, zero packets cross the interconnect and the entire router rests in near-zero dynamic power.
+
+[[../images/aer_event_driven_timeline.svg]]
+
+** Accumulate Versus Multiply-Accumulate Arithmetic
+:PROPERTIES:
+:CUSTOM_ID: accumulate-versus-multiply-accumulate-arithmetic
+:END:
+- Even inside the neuron itself, binary spikes hand neuromorphic hardware one more remarkable gift. Think about tallying votes in a town hall meeting. If every voter submits a 32-bit decimal confidence score like \(0.73918\), the clerk has to pull out a calculator and perform a full floating-point multiplication for every single weight before adding it to the running total. If every voter simply raises a binary hand (\(0\) or \(1\)), multiplication vanishes completely. You just add the weight for each raised hand and skip everyone whose hand stays down.
+
+- In a standard artificial neural network (ANN), every active layer performs dense *Multiply-Accumulate (MAC)* operations.
+
+\[y_i = \sum_{j=1}^{N} w_{ij} \, x_j\]
+
+- In a spiking neural network (SNN), inputs arriving at time step \(t\) are binary events \(s_j[t] \in \{0, 1\}\). Multiplying \(w_{ij}\) by \(0\) does nothing, and multiplying \(w_{ij}\) by \(1\) simply yields \(w_{ij}\). Thus every incoming spike triggers a much cheaper *Accumulate (AC)* operation (a plain addition) strictly for the sparse subset of active indices \(\mathcal{S}_t = \{j \mid s_j[t] = 1\}\).
+
+\[u_i[t] \leftarrow \beta \, u_i[t-1] + \sum_{j \in \mathcal{S}_t} w_{ij}\]
+
+- In 45 nm CMOS silicon, a 32-bit floating-point *MAC* consumes roughly \(4.6\,\text{pJ}\) (\(3.7\,\text{pJ}\) for multiplication plus \(0.9\,\text{pJ}\) for addition), whereas a 32-bit floating-point *AC* consumes only \(0.9\,\text{pJ}\), already a five-fold arithmetic saving. At 8-bit integer precision typical of edge neuromorphic chips, an integer *MAC* costs roughly \(0.23\,\text{pJ}\) while an 8-bit integer *AC* drops to just \(0.03\,\text{pJ}\), nearly an eight-fold win on arithmetic alone.
+
+- Combining arithmetic savings, spike sparsity \(r \in [0, 1]\) (average spikes per neuron per time step), simulation horizon \(T\) (number of time steps per inference), and local memory access gives an honest back-of-the-envelope *SNN-to-ANN energy ratio*.
+
+\[\frac{E_{\text{SNN}}}{E_{\text{ANN}}} \approx T \cdot r \cdot \frac{E_{\text{AC}} + E_{\text{local}}}{E_{\text{MAC}} + E_{\text{DRAM}}}\]
+
+- Notice the crucial engineering caveat hidden right inside that formula. Spiking networks are *not automatically energy-efficient*! If you take a dense rate-coded SNN, run it for \(T = 200\) steps at a high firing rate \(r = 0.25\) on a conventional von Neumann GPU (where \(E_{\text{DRAM}}\) still dominates and zero-skipping is absent), then \(T \cdot r = 50\) and the SNN actually burns *more* energy than a single-pass ANN. Neuromorphic computing wins spectacularly when *all three ingredients align together*, meaning sparse event activity (\(T \cdot r \ll 1\)), accumulate-only event processing, and co-located local synaptic memory.
+
+** Take-Home
+:PROPERTIES:
+:CUSTOM_ID: take-home
+:END:
+- *The von Neumann memory wall dominates AI energy*, because shuttling weights across off-chip DRAM or HBM consumes 100 to 1,000 times more energy per word than performing the floating-point arithmetic itself.
+- *Synchronous clocks waste power on silence*, forcing frame-based hardware to toggle clock trees and multiply sparse zeros on every tick rather than scaling dynamic power \(P_{\text{dyn}} = \alpha C V^2 f\) with real signal changes.
+- *Co-locating local synaptic SRAM beside neuron circuits* eliminates off-chip weight traffic, trading general-purpose DRAM flexibility for massive spatial energy efficiency.
+- *Address-Event Representation (AER)* solves 2D chip wiring limits by multiplexing sparse spikes as compact \((a_k, p_k, t_k)\) digital packets over a shared asynchronous routing fabric.
+- *Binary spikes replace costly MACs with sparse ACs*, yet real-world SNN energy wins require combining low spike budgets (\(T \cdot r \ll 1\)) with true event-driven, memory-colocated hardware.
+
+** Coding Tasks (use CoLab or notebook)
+:PROPERTIES:
+:CUSTOM_ID: coding-tasks-use-colab-or-notebook
+:END:
+1. Model the *von Neumann memory wall* against a co-located neuromorphic core using Horowitz silicon energy constants (\(E_{\text{MAC}} = 4.6\,\text{pJ}\), \(E_{\text{AC}} = 0.9\,\text{pJ}\), \(E_{\text{SRAM}} = 5\,\text{pJ}\), \(E_{\text{DRAM}} = 640\,\text{pJ}\)). Sweep batch size (which governs arithmetic intensity on a GPU) and compare total energy per inference for a \(1024 \times 1024\) layer.
+
+   *PyTorch*
+
+   #+begin_src python
+   import torch
+   import matplotlib.pyplot as plt
+
+   E_MAC, E_AC, E_SRAM, E_DRAM = 4.6, 0.9, 5.0, 640.0
+   N_in, N_out = 1024, 1024
+   n_weights = N_in * N_out
+
+   batches = torch.tensor([1, 2, 4, 8, 16, 32, 64, 128, 256], dtype=torch.float32)
+   gpu_mem_pj = (n_weights * E_DRAM) / batches + (N_in + N_out) * E_DRAM
+   gpu_mac_pj = torch.full_like(batches, n_weights * E_MAC)
+   gpu_total_uj = (gpu_mem_pj + gpu_mac_pj) / 1e6
+
+   T_steps = 8
+   spike_rates = [0.02, 0.05, 0.10]
+   neuro_uj = {r: (T_steps * r * n_weights * (E_AC + E_SRAM)) / 1e6 for r in spike_rates}
+
+   print(f"GPU batch=1 energy per inference: {gpu_total_uj[0].item():.2f} uJ "
+         f"(memory share: {(gpu_mem_pj[0] / (gpu_mem_pj[0] + gpu_mac_pj[0])).item():.1%})")
+   print(f"GPU batch=256 energy per inference: {gpu_total_uj[-1].item():.2f} uJ")
+   for r, e_val in neuro_uj.items():
+       speedup = gpu_total_uj[0].item() / e_val
+       print(f"Neuromorphic (T={T_steps}, r={r:.2f}): {e_val:.2f} uJ ({speedup:.1f}x lower than GPU batch=1)")
+
+   fig, axes = plt.subplots(1, 2, figsize=(11, 4))
+   axes[0].plot(batches.numpy(), gpu_total_uj.numpy(), "o-", color="#e74c3c", lw=2, label="GPU Total (DRAM + MAC)")
+   axes[0].axhline(neuro_uj[0.05], color="#27ae60", lw=2, ls="--", label="Neuromorphic (r=0.05, T=8)")
+   axes[0].axhline(neuro_uj[0.02], color="#3498db", lw=2, ls=":", label="Neuromorphic (r=0.02, T=8)")
+   axes[0].set_xscale("log"); axes[0].set_yscale("log")
+   axes[0].set_xlabel("GPU Batch Size (log scale)"); axes[0].set_ylabel("Energy per Inference (uJ, log scale)")
+   axes[0].set_title("Memory Wall Dominates Low-Batch GPU Inference"); axes[0].legend(); axes[0].grid(alpha=0.3)
+
+   mem_frac = (100.0 * gpu_mem_pj / (gpu_mem_pj + gpu_mac_pj)).numpy()
+   x = range(len(batches))
+   axes[1].bar(x, mem_frac, color="#f39c12", alpha=0.85, label="DRAM Memory Share (%)")
+   axes[1].bar(x, 100.0 - mem_frac, bottom=mem_frac, color="#3498db", alpha=0.85, label="MAC Compute Share (%)")
+   axes[1].set_xticks(x); axes[1].set_xticklabels([str(int(b.item())) for b in batches])
+   axes[1].set_xlabel("Batch Size"); axes[1].set_ylabel("Energy Breakdown (%)")
+   axes[1].set_title("Where GPU Energy Actually Goes"); axes[1].legend(loc="lower left")
+   plt.tight_layout(); plt.show()
+   #+end_src
+
+   *JAX*
+
+   #+begin_src python
+   import jax
+   import jax.numpy as jnp
+   import matplotlib.pyplot as plt
+
+   # Horowitz 45nm silicon energy estimates (picojoules per 32-bit op / access)
+   E_MAC = 4.6
+   E_AC = 0.9
+   E_SRAM = 5.0
+   E_DRAM = 640.0
+
+   N_in, N_out = 1024, 1024
+   n_weights = N_in * N_out
+
+   # Sweep batch sizes for a von Neumann GPU (weights amortised across batch)
+   batches = jnp.array([1, 2, 4, 8, 16, 32, 64, 128, 256])
+   gpu_mem_pj = (n_weights * E_DRAM) / batches + (N_in + N_out) * E_DRAM
+   gpu_mac_pj = jnp.full_like(batches, n_weights * E_MAC, dtype=jnp.float32)
+   gpu_total_uj = (gpu_mem_pj + gpu_mac_pj) / 1e6  # microjoules per sample
+
+   # Neuromorphic co-located core (batch=1 real-time streaming, local SRAM, sparse spikes)
+   T_steps = 8
+   spike_rates = [0.02, 0.05, 0.10]
+   neuro_uj = {}
+   for r in spike_rates:
+       active_ops = T_steps * r * n_weights
+       e_total_pj = active_ops * (E_AC + E_SRAM)
+       neuro_uj[r] = float(e_total_pj / 1e6)
+
+   print(f"GPU batch=1 energy per inference: {float(gpu_total_uj[0]):.2f} uJ "
+         f"(memory share: {float(gpu_mem_pj[0] / (gpu_mem_pj[0] + gpu_mac_pj[0])):.1%})")
+   print(f"GPU batch=256 energy per inference: {float(gpu_total_uj[-1]):.2f} uJ")
+   for r, e_val in neuro_uj.items():
+       speedup = float(gpu_total_uj[0]) / e_val
+       print(f"Neuromorphic (T={T_steps}, r={r:.2f}): {e_val:.2f} uJ ({speedup:.1f}x lower than GPU batch=1)")
+
+   fig, axes = plt.subplots(1, 2, figsize=(11, 4))
+   axes[0].plot(batches, gpu_total_uj, "o-", color="#e74c3c", lw=2, label="GPU Total (DRAM + MAC)")
+   axes[0].axhline(neuro_uj[0.05], color="#27ae60", lw=2, ls="--", label="Neuromorphic (r=0.05, T=8)")
+   axes[0].axhline(neuro_uj[0.02], color="#3498db", lw=2, ls=":", label="Neuromorphic (r=0.02, T=8)")
+   axes[0].set_xscale("log")
+   axes[0].set_yscale("log")
+   axes[0].set_xlabel("GPU Batch Size (log scale)")
+   axes[0].set_ylabel("Energy per Inference (uJ, log scale)")
+   axes[0].set_title("Memory Wall Dominates Low-Batch GPU Inference")
+   axes[0].legend()
+   axes[0].grid(alpha=0.3)
+
+   mem_frac = 100.0 * gpu_mem_pj / (gpu_mem_pj + gpu_mac_pj)
+   axes[1].bar(jnp.arange(len(batches)), mem_frac, color="#f39c12", alpha=0.85, label="DRAM Memory Share (%)")
+   axes[1].bar(jnp.arange(len(batches)), 100.0 - mem_frac, bottom=mem_frac, color="#3498db", alpha=0.85, label="MAC Compute Share (%)")
+   axes[1].set_xticks(jnp.arange(len(batches)))
+   axes[1].set_xticklabels([str(int(b)) for b in batches])
+   axes[1].set_xlabel("Batch Size")
+   axes[1].set_ylabel("Energy Breakdown (%)")
+   axes[1].set_title("Where GPU Energy Actually Goes")
+   axes[1].legend(loc="lower left")
+   plt.tight_layout()
+   plt.show()
+   #+end_src
+
+   *Jacobi (Rust)*
+
+   #+begin_src rust
+   use jacobi::io::plot::Figure;
+   use jacobi::prelude::*;
+
+   fn main() -> Result<()> {
+       let (e_mac, e_ac, e_sram, e_dram) = (4.6_f64, 0.9_f64, 5.0_f64, 640.0_f64);
+       let (n_in, n_out) = (1024.0_f64, 1024.0_f64);
+       let n_weights = n_in * n_out;
+
+       let batches = Tensor::from_f32(&[1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0], &[9]);
+       let gpu_mem_pj = (n_weights * e_dram) / &batches + (n_in + n_out) * e_dram;
+       let gpu_mac_pj = Tensor::full(&[9], n_weights * e_mac, Dtype::F32);
+       let gpu_total_uj = (&gpu_mem_pj + &gpu_mac_pj) / 1e6;
+
+       let g0 = gpu_total_uj.index(0).item()? as f64;
+       let mem_share = (gpu_mem_pj.index(0) / (gpu_mem_pj.index(0) + gpu_mac_pj.index(0))).item()? * 100.0;
+       println!("GPU batch=1 energy per inference: {g0:.2} uJ (memory share: {mem_share:.1}%)");
+       println!("GPU batch=256 energy per inference: {:.2} uJ", gpu_total_uj.index(-1).item()?);
+
+       let t_steps = 8.0;
+       for r in [0.02, 0.05, 0.10] {
+           let e_val = t_steps * r * n_weights * (e_ac + e_sram) / 1e6;
+           println!("Neuromorphic (T=8, r={r:.2}): {e_val:.2} uJ ({:.1}x lower than GPU batch=1)", g0 / e_val);
+       }
+
+       let neuro_05 = Tensor::full(&[9], t_steps * 0.05 * n_weights * (e_ac + e_sram) / 1e6, Dtype::F32);
+       Figure::new()
+           .title("Memory Wall Dominates Low-Batch GPU Inference (log10 uJ)")
+           .xlabel("log2(GPU Batch Size)")
+           .ylabel("log10(Energy per Inference [uJ])")
+           .plot(&batches.log2(), &gpu_total_uj.log10(), Some("GPU Total (DRAM + MAC)"))?
+           .plot(&batches.log2(), &neuro_05.log10(), Some("Neuromorphic (r=0.05, T=8)"))?
+           .save_svg("memory_wall_energy.svg")?;
+       Ok(())
+   }
+   #+end_src
+
+2. Simulate an *Address-Event Representation (AER)* encoder watching a 1D sensor array of 64 pixels while a small bright object glides across a static background, then stops still. Compare dense frame-based reads against sparse AER packets over 80 time steps.
+
+   *PyTorch*
+
+   #+begin_src python
+   import torch
+   import matplotlib.pyplot as plt
+
+   T, P = 80, 64
+   xs = torch.arange(P, dtype=torch.float32)
+
+   frames = []
+   pos = 12.0
+   for t in range(T):
+       if 10 <= t <= 45:
+           pos += 0.9
+       elif t >= 66:
+           pos -= 1.1
+       frames.append(torch.exp(-0.5 * ((xs - pos) / 2.2) ** 2))
+   frames = torch.stack(frames, dim=0)
+
+   theta_delta = 0.15
+   ref = frames[0].clone()
+   aer_times, aer_addrs, aer_pols = [], [], []
+
+   for t in range(1, T):
+       diff = frames[t] - ref
+       on_mask = diff >= theta_delta
+       off_mask = diff <= -theta_delta
+       for addr in on_mask.nonzero(as_tuple=False).flatten().tolist():
+           aer_times.append(t); aer_addrs.append(addr); aer_pols.append(1)
+       for addr in off_mask.nonzero(as_tuple=False).flatten().tolist():
+           aer_times.append(t); aer_addrs.append(addr); aer_pols.append(-1)
+       ref = torch.where(on_mask | off_mask, frames[t], ref)
+
+   dense_pixels = (T - 1) * P
+   total_aer = len(aer_times)
+   print(f"Dense frame reads: {dense_pixels} | Total AER packets: {total_aer}")
+   print(f"Event-driven bandwidth reduction: {dense_pixels / max(total_aer, 1):.1f}x")
+
+   aer_t = torch.tensor(aer_times)
+   aer_a = torch.tensor(aer_addrs)
+   aer_p = torch.tensor(aer_pols)
+
+   fig, axes = plt.subplots(1, 2, figsize=(11, 4))
+   axes[0].imshow(frames.T.numpy(), aspect="auto", origin="lower", cmap="viridis")
+   axes[0].set_xlabel("Time Step t"); axes[0].set_ylabel("Pixel Address")
+   axes[0].set_title("Dense Synchronous Frames (All 64 Pixels Every Tick)")
+
+   on_idx, off_idx = aer_p == 1, aer_p == -1
+   axes[1].scatter(aer_t[on_idx].numpy(), aer_a[on_idx].numpy(), s=14, color="#27ae60", label="ON (+1) packet")
+   axes[1].scatter(aer_t[off_idx].numpy(), aer_a[off_idx].numpy(), s=14, color="#e74c3c", label="OFF (-1) packet")
+   axes[1].axvspan(46, 65, color="#95a5a6", alpha=0.2, label="Static pause (0 packets)")
+   axes[1].set_xlim(0, T); axes[1].set_ylim(0, P)
+   axes[1].set_xlabel("Time Step t"); axes[1].set_ylabel("AER Neuron Address")
+   axes[1].set_title("Sparse AER Event Stream (Silent When Static)")
+   axes[1].legend(loc="upper left", fontsize=8); plt.tight_layout(); plt.show()
+   #+end_src
+
+   *JAX*
+
+   #+begin_src python
+   import jax
+   import jax.numpy as jnp
+   import matplotlib.pyplot as plt
+
+   # Synthetic 1D scene: 64 pixels over 80 time steps
+   T, P = 80, 64
+   xs = jnp.arange(P, dtype=jnp.float32)
+
+   # Object moves during t in [10, 45], pauses during t in [46, 65], moves again in [66, 79]
+   frames = []
+   pos = 12.0
+   for t in range(T):
+       if 10 <= t <= 45:
+           pos = pos + 0.9
+       elif t >= 66:
+           pos = pos - 1.1
+       img = jnp.exp(-0.5 * ((xs - pos) / 2.2) ** 2)
+       frames.append(img)
+   frames = jnp.stack(frames, axis=0)  # (T, P)
+
+   # Delta-based AER encoder emitting (t, address, polarity) packets on threshold crossing
+   theta_delta = 0.15
+   ref = frames[0]
+   aer_times, aer_addrs, aer_pols = [], [], []
+   events_per_step = []
+
+   for t in range(1, T):
+       diff = frames[t] - ref
+       on_mask = diff >= theta_delta
+       off_mask = diff <= -theta_delta
+       step_count = 0
+       for addr in range(P):
+           if bool(on_mask[addr]):
+               aer_times.append(t)
+               aer_addrs.append(addr)
+               aer_pols.append(1)
+               step_count += 1
+           elif bool(off_mask[addr]):
+               aer_times.append(t)
+               aer_addrs.append(addr)
+               aer_pols.append(-1)
+               step_count += 1
+       ref = jnp.where(on_mask | off_mask, frames[t], ref)
+       events_per_step.append(step_count)
+
+   dense_pixels = (T - 1) * P
+   total_aer = len(aer_times)
+   compression = dense_pixels / max(total_aer, 1)
+   print(f"Dense frame reads: {dense_pixels} | Total AER packets: {total_aer}")
+   print(f"Event-driven bandwidth reduction: {compression:.1f}x")
+
+   aer_times = jnp.array(aer_times)
+   aer_addrs = jnp.array(aer_addrs)
+   aer_pols = jnp.array(aer_pols)
+
+   fig, axes = plt.subplots(1, 2, figsize=(11, 4))
+   axes[0].imshow(frames.T, aspect="auto", origin="lower", cmap="viridis")
+   axes[0].set_xlabel("Time Step t")
+   axes[0].set_ylabel("Pixel Address")
+   axes[0].set_title("Dense Synchronous Frames (All 64 Pixels Every Tick)")
+
+   on_idx = aer_pols == 1
+   off_idx = aer_pols == -1
+   axes[1].scatter(aer_times[on_idx], aer_addrs[on_idx], s=14, color="#27ae60", label="ON (+1) packet")
+   axes[1].scatter(aer_times[off_idx], aer_addrs[off_idx], s=14, color="#e74c3c", label="OFF (-1) packet")
+   axes[1].axvspan(46, 65, color="#95a5a6", alpha=0.2, label="Static pause (0 packets)")
+   axes[1].set_xlim(0, T)
+   axes[1].set_ylim(0, P)
+   axes[1].set_xlabel("Time Step t")
+   axes[1].set_ylabel("AER Neuron Address")
+   axes[1].set_title("Sparse AER Event Stream (Silent When Static)")
+   axes[1].legend(loc="upper left", fontsize=8)
+   plt.tight_layout()
+   plt.show()
+   #+end_src
+
+   *Jacobi (Rust)*
+
+   #+begin_src rust
+   use jacobi::io::plot::Figure;
+   use jacobi::prelude::*;
+
+   fn main() -> Result<()> {
+       let (t_steps, p) = (80_usize, 64_usize);
+       let xs = Tensor::arange(0.0, p as f64, 1.0);
+
+       let mut frame_list = Vec::with_capacity(t_steps);
+       let mut pos = 12.0_f64;
+       for t in 0..t_steps {
+           if (10..=45).contains(&t) { pos += 0.9; } else if t >= 66 { pos -= 1.1; }
+           frame_list.push((-0.5 * ((&xs - pos) / 2.2).powf(2.0)).exp());
+       }
+
+       let theta_delta = 0.15;
+       let mut ref_frame = frame_list[0].clone();
+       let (mut on_t, mut on_a, mut off_t, mut off_a) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+
+       for t in 1..t_steps {
+           let diff = &frame_list[t] - &ref_frame;
+           let on_mask = diff.ge_scalar(theta_delta);
+           let off_mask = diff.le_scalar(-theta_delta);
+           let on_v = on_mask.to_f32().to_vec_f32()?;
+           let off_v = off_mask.to_f32().to_vec_f32()?;
+           for addr in 0..p {
+               if on_v[addr] > 0.5 { on_t.push(t as f32); on_a.push(addr as f32); }
+               else if off_v[addr] > 0.5 { off_t.push(t as f32); off_a.push(addr as f32); }
+           }
+           ref_frame = Tensor::where_select(&on_mask.logical_or(&off_mask), &frame_list[t], &ref_frame);
+       }
+
+       let dense_pixels = (t_steps - 1) * p;
+       let total_aer = on_t.len() + off_t.len();
+       println!("Dense frame reads: {dense_pixels} | Total AER packets: {total_aer}");
+       println!("Event-driven bandwidth reduction: {:.1}x", dense_pixels as f64 / total_aer.max(1) as f64);
+
+       Figure::new()
+           .title("Sparse AER Event Stream (Silent When Static)")
+           .xlabel("Time Step t")
+           .ylabel("AER Neuron Address")
+           .scatter(&Tensor::from_f32(&on_t, &[on_t.len()]), &Tensor::from_f32(&on_a, &[on_a.len()]), Some("ON (+1)"))?
+           .scatter(&Tensor::from_f32(&off_t, &[off_t.len()]), &Tensor::from_f32(&off_a, &[off_a.len()]), Some("OFF (-1)"))?
+           .save_svg("aer_event_stream.svg")?;
+       Ok(())
+   }
+   #+end_src
+
+3. Map the *AC-versus-MAC break-even frontier* across firing sparsity \(r\) and simulation window \(T\) in both a pure arithmetic comparison (same memory) and a full hardware comparison (local SRAM versus off-chip DRAM), revealing exactly when an SNN beats a dense ANN.
+
+   *PyTorch*
+
+   #+begin_src python
+   import torch
+   import matplotlib.pyplot as plt
+
+   rates = torch.linspace(0.01, 0.35, 60)
+   steps = torch.linspace(1.0, 64.0, 60)
+   R_grid, T_grid = torch.meshgrid(rates, steps, indexing="xy")
+
+   E_mac_int8, E_ac_int8 = 0.23, 0.03
+   E_sram_int8, E_dram_int8 = 1.25, 160.0
+   ratio_same_mem = T_grid * R_grid * (E_ac_int8 + E_sram_int8) / (E_mac_int8 + E_sram_int8)
+   ratio_full_hw = T_grid * R_grid * (E_ac_int8 + E_sram_int8) / (E_mac_int8 + E_dram_int8)
+
+   print(f"Pure AC+SRAM vs MAC+SRAM ratio at T=8, r=0.05: {8 * 0.05 * (E_ac_int8 + E_sram_int8) / (E_mac_int8 + E_sram_int8):.3f}")
+   print(f"Neuromorphic SRAM vs GPU DRAM ratio at T=8, r=0.05: {8 * 0.05 * (E_ac_int8 + E_sram_int8) / (E_mac_int8 + E_dram_int8):.5f}")
+
+   fig, axes = plt.subplots(1, 2, figsize=(11, 4.2))
+   c0 = axes[0].contourf(R_grid.numpy(), T_grid.numpy(), torch.log10(ratio_same_mem).numpy(), levels=20, cmap="RdYlGn_r")
+   axes[0].contour(R_grid.numpy(), T_grid.numpy(), ratio_same_mem.numpy(), levels=[1.0], colors="#333333", linewidths=2.2)
+   fig.colorbar(c0, ax=axes[0], label="log10(E_SNN / E_ANN)")
+   axes[0].set_xlabel("Mean Spike Rate r (spikes / neuron / step)"); axes[0].set_ylabel("Simulation Window T (steps)")
+   axes[0].set_title("Same Memory (Break-Even Line = 1.0)")
+
+   c1 = axes[1].contourf(R_grid.numpy(), T_grid.numpy(), torch.log10(ratio_full_hw).numpy(), levels=20, cmap="RdYlGn_r")
+   fig.colorbar(c1, ax=axes[1], label="log10(E_Neuro / E_GPU)")
+   axes[1].set_xlabel("Mean Spike Rate r (spikes / neuron / step)"); axes[1].set_ylabel("Simulation Window T (steps)")
+   axes[1].set_title("Local SRAM + AC vs Off-Chip DRAM + MAC")
+   plt.tight_layout(); plt.show()
+   #+end_src
+
+   *JAX*
+
+   #+begin_src python
+   import jax
+   import jax.numpy as jnp
+   import matplotlib.pyplot as plt
+
+   # Sweep firing rate r and number of time steps T
+   rates = jnp.linspace(0.01, 0.35, 60)
+   steps = jnp.linspace(1.0, 64.0, 60)
+   R_grid, T_grid = jnp.meshgrid(rates, steps)
+
+   # Case A: Same on-chip SRAM memory (pure AC vs MAC arithmetic advantage)
+   E_mac_int8, E_ac_int8 = 0.23, 0.03
+   E_sram_int8 = 1.25
+   ratio_same_mem = T_grid * R_grid * (E_ac_int8 + E_sram_int8) / (E_mac_int8 + E_sram_int8)
+
+   # Case B: Neuromorphic local SRAM + AC vs GPU off-chip DRAM + MAC (batch=1)
+   E_dram_int8 = 160.0
+   ratio_full_hw = T_grid * R_grid * (E_ac_int8 + E_sram_int8) / (E_mac_int8 + E_dram_int8)
+
+   print(f"Pure AC+SRAM vs MAC+SRAM ratio at T=8, r=0.05: {8 * 0.05 * (E_ac_int8 + E_sram_int8) / (E_mac_int8 + E_sram_int8):.3f}")
+   print(f"Neuromorphic SRAM vs GPU DRAM ratio at T=8, r=0.05: {8 * 0.05 * (E_ac_int8 + E_sram_int8) / (E_mac_int8 + E_dram_int8):.5f}")
+
+   fig, axes = plt.subplots(1, 2, figsize=(11, 4.2))
+   c0 = axes[0].contourf(R_grid, T_grid, jnp.log10(ratio_same_mem), levels=20, cmap="RdYlGn_r")
+   axes[0].contour(R_grid, T_grid, ratio_same_mem, levels=[1.0], colors="#333333", linewidths=2.2)
+   fig.colorbar(c0, ax=axes[0], label="log10(E_SNN / E_ANN)")
+   axes[0].set_xlabel("Mean Spike Rate r (spikes / neuron / step)")
+   axes[0].set_ylabel("Simulation Window T (steps)")
+   axes[0].set_title("Same Memory (Break-Even Line = 1.0)")
+
+   c1 = axes[1].contourf(R_grid, T_grid, jnp.log10(ratio_full_hw), levels=20, cmap="RdYlGn_r")
+   fig.colorbar(c1, ax=axes[1], label="log10(E_Neuro / E_GPU)")
+   axes[1].set_xlabel("Mean Spike Rate r (spikes / neuron / step)")
+   axes[1].set_ylabel("Simulation Window T (steps)")
+   axes[1].set_title("Local SRAM + AC vs Off-Chip DRAM + MAC")
+   plt.tight_layout()
+   plt.show()
+   #+end_src
+
+   *Jacobi (Rust)*
+
+   #+begin_src rust
+   use jacobi::io::plot::Figure;
+   use jacobi::prelude::*;
+
+   fn main() -> Result<()> {
+       let rates = Tensor::linspace(0.01, 0.35, 60);
+       let steps = Tensor::linspace(1.0, 64.0, 60);
+       let (t_grid, r_grid) = Tensor::meshgrid(&steps, &rates);
+
+       let (e_mac, e_ac, e_sram, e_dram) = (0.23_f64, 0.03_f64, 1.25_f64, 160.0_f64);
+       let ratio_same = &t_grid * &r_grid * ((e_ac + e_sram) / (e_mac + e_sram));
+       let ratio_full = &t_grid * &r_grid * ((e_ac + e_sram) / (e_mac + e_dram));
+
+       println!("Pure AC+SRAM vs MAC+SRAM ratio at T=8, r=0.05: {:.3}", 8.0 * 0.05 * (e_ac + e_sram) / (e_mac + e_sram));
+       println!("Neuromorphic SRAM vs GPU DRAM ratio at T=8, r=0.05: {:.5}", 8.0 * 0.05 * (e_ac + e_sram) / (e_mac + e_dram));
+       println!("Min / Max log10(E_Neuro / E_GPU): {:.2} .. {:.2}", ratio_full.log10().min().item()?, ratio_full.log10().max().item()?);
+
+       Figure::new()
+           .title("Same Memory log10(E_SNN / E_ANN) Over (T, r)")
+           .xlabel("Mean Spike Rate r Index")
+           .ylabel("Simulation Window T Index")
+           .imshow(&ratio_same.log10())?
+           .save_svg("ac_vs_mac_frontier.svg")?;
+       Ok(())
+   }
+   #+end_src

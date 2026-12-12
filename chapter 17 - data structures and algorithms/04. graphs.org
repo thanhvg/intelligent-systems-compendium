@@ -1,0 +1,699 @@
+* Graphs
+:PROPERTIES:
+:CUSTOM_ID: graphs
+:END:
+/Graphs model relationships and connections, from social networks to road maps to dependency chains. This file covers representations, BFS, DFS, shortest paths, topological sort, connected components, and approximate nearest-neighbour graph search for modern AI vector databases./
+
+- We covered graph theory in chapter 15 (adjacency matrices, Laplacian, spectral properties) and chapter 16 (trees, planarity, colouring). Here we focus on *algorithmic patterns*: how to traverse, search, and optimise over graphs in code.
+
+- The two fundamental graph algorithms are *BFS* and *DFS*. Nearly every graph problem reduces to one of these, possibly with modifications. Master these two and you can solve the vast majority of graph problems.
+
+** Graph Representations
+:PROPERTIES:
+:CUSTOM_ID: graph-representations
+:END:
+- *Adjacency list*: for each node, store a list of its neighbours. Space: \(O(|V| + |E|)\). Best for sparse graphs (most real-world graphs).
+
+*Python*
+
+#+begin_src python
+# Undirected graph
+graph = {
+    0: [1, 2],
+    1: [0, 3],
+    2: [0, 3],
+    3: [1, 2]
+}
+
+# From edge list
+def build_graph(n, edges):
+    graph = {i: [] for i in range(n)}
+    for u, v in edges:
+        graph[u].append(v)
+        graph[v].append(u)  # omit for directed
+    return graph
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+use std::collections::HashMap;
+
+// Undirected graph
+pub fn example_graph() -> HashMap<usize, Vec<usize>> {
+    HashMap::from([
+        (0, vec![1, 2]),
+        (1, vec![0, 3]),
+        (2, vec![0, 3]),
+        (3, vec![1, 2]),
+    ])
+}
+
+// From edge list
+pub fn build_graph(n: usize, edges: &[(usize, usize)]) -> Vec<Vec<usize>> {
+    let mut graph = vec![Vec::new(); n];
+    for &(u, v) in edges {
+        graph[u].push(v);
+        graph[v].push(u); // omit for directed
+    }
+    graph
+}
+#+end_src
+
+- *Adjacency matrix*: \(n \times n\) matrix where \(A[i][j] = 1\) if edge \((i, j)\) exists. Space: \(O(|V|^2)\). Best for dense graphs or when you need \(O(1)\) edge lookup.
+
+- *When to use which*: adjacency list for almost everything. Matrix only when the graph is dense (\(|E| \approx |V|^2\)) or you need constant-time edge existence checks.
+
+** Pattern: BFS (Breadth-First Search)
+:PROPERTIES:
+:CUSTOM_ID: pattern-bfs-breadth-first-search
+:END:
+- BFS explores nodes *level by level* using a queue. It is the go-to algorithm for:
+  - Shortest path in *unweighted* graphs
+  - Level-order traversal
+  - Finding connected components
+  - Any problem asking for the "minimum number of steps"
+
+*Python*
+
+#+begin_src python
+from collections import deque
+
+def bfs(graph, start):
+    visited = {start}
+    queue = deque([start])
+
+    while queue:
+        node = queue.popleft()
+        for neighbour in graph[node]:
+            if neighbour not in visited:
+                visited.add(neighbour)
+                queue.append(neighbour)
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+use std::collections::{HashSet, VecDeque};
+
+pub fn bfs(graph: &[Vec<usize>], start: usize) {
+    let mut visited = HashSet::from([start]);
+    let mut queue = VecDeque::from([start]);
+
+    while let Some(node) = queue.pop_front() {
+        for &neighbour in &graph[node] {
+            if visited.insert(neighbour) {
+                queue.push_back(neighbour);
+            }
+        }
+    }
+}
+#+end_src
+
+- *Critical*: add to =visited= when *enqueuing*, not when dequeuing. If you mark visited on dequeue, the same node can be enqueued multiple times from different predecessors, wasting time and potentially causing incorrect results.
+
+*** Easy: Number of Islands
+:PROPERTIES:
+:CUSTOM_ID: easy-number-of-islands
+:END:
+- *Problem*: given a 2D grid of '1's (land) and '0's (water), count the number of islands.
+
+- *Pattern*: iterate through the grid. When you find a '1', BFS/DFS to mark all connected land cells as visited. Each BFS initiation is one island.
+
+*Python*
+
+#+begin_src python
+from collections import deque
+
+def num_islands(grid):
+    if not grid:
+        return 0
+
+    rows, cols = len(grid), len(grid[0])
+    count = 0
+
+    for r in range(rows):
+        for c in range(cols):
+            if grid[r][c] == '1':
+                count += 1
+                # BFS to mark entire island
+                queue = deque([(r, c)])
+                grid[r][c] = '0'  # mark visited
+                while queue:
+                    cr, cc = queue.popleft()
+                    for dr, dc in [(0,1),(0,-1),(1,0),(-1,0)]:
+                        nr, nc = cr + dr, cc + dc
+                        if 0 <= nr < rows and 0 <= nc < cols and grid[nr][nc] == '1':
+                            grid[nr][nc] = '0'
+                            queue.append((nr, nc))
+
+    return count
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+use std::collections::VecDeque;
+
+pub fn num_islands(grid: &mut [Vec<char>]) -> usize {
+    if grid.is_empty() {
+        return 0;
+    }
+
+    let (rows, cols) = (grid.len(), grid[0].len());
+    let mut count = 0;
+
+    for r in 0..rows {
+        for c in 0..cols {
+            if grid[r][c] == '1' {
+                count += 1;
+                // BFS to mark entire island
+                let mut queue = VecDeque::from([(r, c)]);
+                grid[r][c] = '0'; // mark visited
+                while let Some((cr, cc)) = queue.pop_front() {
+                    for (dr, dc) in [(0isize, 1), (0, -1), (1, 0), (-1, 0)] {
+                        let (Some(nr), Some(nc)) =
+                            (cr.checked_add_signed(dr), cc.checked_add_signed(dc))
+                        else {
+                            continue;
+                        };
+                        if nr < rows && nc < cols && grid[nr][nc] == '1' {
+                            grid[nr][nc] = '0';
+                            queue.push_back((nr, nc));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    count
+}
+#+end_src
+
+- *Pitfall*: the =directions = [(0,1),(0,-1),(1,0),(-1,0)]= pattern for 4-connected grid neighbours is used in almost every grid problem. Memorise it. For 8-connected, add the diagonals.
+
+- *Pitfall*: modifying the input grid (=grid[r][c] = '0'=) avoids needing a separate =visited= set. This is acceptable in interviews but be explicit about the tradeoff (mutates input).
+
+*** Medium: Rotting Oranges
+:PROPERTIES:
+:CUSTOM_ID: medium-rotting-oranges
+:END:
+- *Problem*: fresh oranges rot if adjacent to a rotten orange. Return the minimum time until all oranges are rotten (or -1 if impossible).
+
+- *Pattern*: multi-source BFS. Start with all initially rotten oranges in the queue simultaneously. Each BFS level is one time step.
+
+*Python*
+
+#+begin_src python
+from collections import deque
+
+def oranges_rotting(grid):
+    rows, cols = len(grid), len(grid[0])
+    queue = deque()
+    fresh = 0
+
+    for r in range(rows):
+        for c in range(cols):
+            if grid[r][c] == 2:
+                queue.append((r, c))
+            elif grid[r][c] == 1:
+                fresh += 1
+
+    if fresh == 0:
+        return 0
+
+    time = 0
+    while queue and fresh > 0:
+        time += 1
+        for _ in range(len(queue)):
+            cr, cc = queue.popleft()
+            for dr, dc in [(0,1),(0,-1),(1,0),(-1,0)]:
+                nr, nc = cr + dr, cc + dc
+                if 0 <= nr < rows and 0 <= nc < cols and grid[nr][nc] == 1:
+                    grid[nr][nc] = 2
+                    fresh -= 1
+                    queue.append((nr, nc))
+
+    return time if fresh == 0 else -1
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+use std::collections::VecDeque;
+
+pub fn oranges_rotting(grid: &mut [Vec<i32>]) -> i32 {
+    let (rows, cols) = (grid.len(), grid[0].len());
+    let mut queue = VecDeque::new();
+    let mut fresh = 0;
+
+    for (r, row) in grid.iter().enumerate() {
+        for (c, &cell) in row.iter().enumerate() {
+            if cell == 2 {
+                queue.push_back((r, c));
+            } else if cell == 1 {
+                fresh += 1;
+            }
+        }
+    }
+
+    if fresh == 0 {
+        return 0;
+    }
+
+    let mut time = 0;
+    while !queue.is_empty() && fresh > 0 {
+        time += 1;
+        for _ in 0..queue.len() {
+            let (cr, cc) = queue.pop_front().unwrap();
+            for (dr, dc) in [(0isize, 1), (0, -1), (1, 0), (-1, 0)] {
+                let (Some(nr), Some(nc)) =
+                    (cr.checked_add_signed(dr), cc.checked_add_signed(dc))
+                else {
+                    continue;
+                };
+                if nr < rows && nc < cols && grid[nr][nc] == 1 {
+                    grid[nr][nc] = 2;
+                    fresh -= 1;
+                    queue.push_back((nr, nc));
+                }
+            }
+        }
+    }
+
+    if fresh == 0 { time } else { -1 }
+}
+#+end_src
+
+- *Key insight*: multi-source BFS processes all sources simultaneously. This gives the shortest distance from /any/ source, which is exactly "how long until the last fresh orange rots."
+
+** Pattern: DFS (Depth-First Search)
+:PROPERTIES:
+:CUSTOM_ID: pattern-dfs-depth-first-search
+:END:
+- DFS explores as deep as possible before backtracking. It uses a stack (explicit or the call stack via recursion). DFS is the go-to for:
+  - Cycle detection
+  - Topological sorting
+  - Connected components
+  - Backtracking / exhaustive search
+  - Path-finding with constraints
+
+*Python*
+
+#+begin_src python
+def dfs(graph, node, visited=None):
+    if visited is None:
+        visited = set()
+    visited.add(node)
+    for neighbour in graph[node]:
+        if neighbour not in visited:
+            dfs(graph, neighbour, visited)
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+use std::collections::HashSet;
+
+pub fn dfs(graph: &[Vec<usize>], node: usize, visited: &mut HashSet<usize>) {
+    visited.insert(node);
+    for &neighbour in &graph[node] {
+        if !visited.contains(&neighbour) {
+            dfs(graph, neighbour, visited);
+        }
+    }
+}
+#+end_src
+
+*** Medium: Course Schedule (Cycle Detection)
+:PROPERTIES:
+:CUSTOM_ID: medium-course-schedule-cycle-detection
+:END:
+- *Problem*: given \(n\) courses and prerequisites, determine if all courses can be completed (i.e., no circular dependencies).
+
+- *Pattern*: detect a cycle in a directed graph. Use DFS with three states: unvisited, in-progress (on the current DFS path), and completed.
+
+*Python*
+
+#+begin_src python
+def can_finish(num_courses, prerequisites):
+    graph = {i: [] for i in range(num_courses)}
+    for course, prereq in prerequisites:
+        graph[course].append(prereq)
+
+    # 0 = unvisited, 1 = in-progress, 2 = completed
+    state = [0] * num_courses
+
+    def has_cycle(node):
+        if state[node] == 1:
+            return True   # back edge → cycle
+        if state[node] == 2:
+            return False  # already fully explored
+
+        state[node] = 1  # mark in-progress
+        for neighbour in graph[node]:
+            if has_cycle(neighbour):
+                return True
+        state[node] = 2  # mark completed
+        return False
+
+    for course in range(num_courses):
+        if has_cycle(course):
+            return False
+    return True
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+pub fn can_finish(num_courses: usize, prerequisites: &[(usize, usize)]) -> bool {
+    let mut graph = vec![Vec::new(); num_courses];
+    for &(course, prereq) in prerequisites {
+        graph[course].push(prereq);
+    }
+
+    // 0 = unvisited, 1 = in-progress, 2 = completed
+    let mut state = vec![0u8; num_courses];
+
+    fn has_cycle(node: usize, graph: &[Vec<usize>], state: &mut [u8]) -> bool {
+        if state[node] == 1 {
+            return true;  // back edge → cycle
+        }
+        if state[node] == 2 {
+            return false; // already fully explored
+        }
+
+        state[node] = 1; // mark in-progress
+        for &neighbour in &graph[node] {
+            if has_cycle(neighbour, graph, state) {
+                return true;
+            }
+        }
+        state[node] = 2; // mark completed
+        false
+    }
+
+    for course in 0..num_courses {
+        if has_cycle(course, &graph, &mut state) {
+            return false;
+        }
+    }
+    true
+}
+#+end_src
+
+- *Why three states*: two states (visited/unvisited) cannot distinguish "I am currently exploring this node" from "I finished exploring this node." Finding a node that is currently being explored (state = 1) means we have found a cycle. Finding one that is fully explored (state = 2) is just a cross edge, not a cycle.
+
+*** Medium: Course Schedule II (Topological Sort)
+:PROPERTIES:
+:CUSTOM_ID: medium-course-schedule-ii-topological-sort
+:END:
+- *Problem*: return a valid course order (topological ordering).
+
+- *Pattern (Kahn's algorithm --- BFS-based)*: start with nodes that have no incoming edges (indegree 0). Process them, reduce indegree of their neighbours. Repeat.
+
+*Python*
+
+#+begin_src python
+from collections import deque
+
+def find_order(num_courses, prerequisites):
+    graph = {i: [] for i in range(num_courses)}
+    indegree = [0] * num_courses
+
+    for course, prereq in prerequisites:
+        graph[prereq].append(course)
+        indegree[course] += 1
+
+    queue = deque([i for i in range(num_courses) if indegree[i] == 0])
+    order = []
+
+    while queue:
+        node = queue.popleft()
+        order.append(node)
+        for neighbour in graph[node]:
+            indegree[neighbour] -= 1
+            if indegree[neighbour] == 0:
+                queue.append(neighbour)
+
+    return order if len(order) == num_courses else []  # empty = cycle exists
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+use std::collections::VecDeque;
+
+pub fn find_order(num_courses: usize, prerequisites: &[(usize, usize)]) -> Vec<usize> {
+    let mut graph = vec![Vec::new(); num_courses];
+    let mut indegree = vec![0usize; num_courses];
+
+    for &(course, prereq) in prerequisites {
+        graph[prereq].push(course);
+        indegree[course] += 1;
+    }
+
+    let mut queue: VecDeque<usize> = (0..num_courses)
+        .filter(|&i| indegree[i] == 0)
+        .collect();
+    let mut order = Vec::with_capacity(num_courses);
+
+    while let Some(node) = queue.pop_front() {
+        order.push(node);
+        for &neighbour in &graph[node] {
+            indegree[neighbour] -= 1;
+            if indegree[neighbour] == 0 {
+                queue.push_back(neighbour);
+            }
+        }
+    }
+
+    if order.len() == num_courses { order } else { Vec::new() } // empty = cycle exists
+}
+#+end_src
+
+- *Pitfall*: if the result has fewer nodes than the graph, a cycle exists (some nodes' indegree never reached 0).
+
+** Shortest Paths
+:PROPERTIES:
+:CUSTOM_ID: shortest-paths
+:END:
+*** Dijkstra's Algorithm
+:PROPERTIES:
+:CUSTOM_ID: dijkstras-algorithm
+:END:
+- Finds shortest paths from a source to all other nodes in a *non-negative* weighted graph. Uses a priority queue (min-heap).
+
+*Python*
+
+#+begin_src python
+import heapq
+
+def dijkstra(graph, start):
+    # graph: {node: [(neighbour, weight), ...]}
+    dist = {node: float('inf') for node in graph}
+    dist[start] = 0
+    heap = [(0, start)]
+
+    while heap:
+        d, node = heapq.heappop(heap)
+        if d > dist[node]:
+            continue  # stale entry
+
+        for neighbour, weight in graph[node]:
+            new_dist = d + weight
+            if new_dist < dist[neighbour]:
+                dist[neighbour] = new_dist
+                heapq.heappush(heap, (new_dist, neighbour))
+
+    return dist
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
+
+pub fn dijkstra(
+    graph: &HashMap<usize, Vec<(usize, u64)>>,
+    start: usize,
+) -> HashMap<usize, u64> {
+    // graph: {node: [(neighbour, weight), ...]}
+    let mut dist: HashMap<usize, u64> = graph.keys().map(|&node| (node, u64::MAX)).collect();
+    dist.insert(start, 0);
+    let mut heap = BinaryHeap::from([Reverse((0u64, start))]);
+
+    while let Some(Reverse((d, node))) = heap.pop() {
+        if d > dist[&node] {
+            continue; // stale entry
+        }
+
+        if let Some(neighbours) = graph.get(&node) {
+            for &(neighbour, weight) in neighbours {
+                let new_dist = d + weight;
+                if new_dist < *dist.get(&neighbour).unwrap_or(&u64::MAX) {
+                    dist.insert(neighbour, new_dist);
+                    heap.push(Reverse((new_dist, neighbour)));
+                }
+            }
+        }
+    }
+
+    dist
+}
+#+end_src
+
+- Time: \(O((|V| + |E|) \log |V|)\) with a binary heap.
+
+- *Pitfall*: the =if d > dist[node]: continue= line is essential. Without it, you process stale heap entries, potentially degrading to \(O(|V|^2)\).
+
+- *Pitfall*: Dijkstra does not work with negative weights. If an edge has negative weight, the greedy assumption (once a node is finalised, its distance is optimal) breaks. Use Bellman-Ford instead.
+
+*** Hard: Network Delay Time
+:PROPERTIES:
+:CUSTOM_ID: hard-network-delay-time
+:END:
+- *Problem*: given \(n\) nodes and weighted directed edges, find the time for a signal to reach all nodes from a source. Return -1 if not all nodes are reachable.
+
+*Python*
+
+#+begin_src python
+def network_delay(times, n, k):
+    graph = {i: [] for i in range(1, n + 1)}
+    for u, v, w in times:
+        graph[u].append((v, w))
+
+    dist = dijkstra(graph, k)
+    max_time = max(dist.values())
+    return max_time if max_time < float('inf') else -1
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
+
+fn dijkstra(graph: &HashMap<usize, Vec<(usize, u64)>>, start: usize) -> HashMap<usize, u64> {
+    let mut dist: HashMap<usize, u64> = graph.keys().map(|&node| (node, u64::MAX)).collect();
+    dist.insert(start, 0);
+    let mut heap = BinaryHeap::from([Reverse((0u64, start))]);
+
+    while let Some(Reverse((d, node))) = heap.pop() {
+        if d > dist[&node] {
+            continue;
+        }
+        if let Some(neighbours) = graph.get(&node) {
+            for &(neighbour, weight) in neighbours {
+                let new_dist = d + weight;
+                if new_dist < *dist.get(&neighbour).unwrap_or(&u64::MAX) {
+                    dist.insert(neighbour, new_dist);
+                    heap.push(Reverse((new_dist, neighbour)));
+                }
+            }
+        }
+    }
+
+    dist
+}
+
+pub fn network_delay(times: &[(usize, usize, u64)], n: usize, k: usize) -> i64 {
+    let mut graph: HashMap<usize, Vec<(usize, u64)>> =
+        (1..=n).map(|i| (i, Vec::new())).collect();
+    for &(u, v, w) in times {
+        graph.entry(u).or_default().push((v, w));
+    }
+
+    let dist = dijkstra(&graph, k);
+    let max_time = dist.values().copied().max().unwrap_or(u64::MAX);
+    if max_time < u64::MAX { max_time as i64 } else { -1 }
+}
+#+end_src
+
+** Strongly Connected Components
+:PROPERTIES:
+:CUSTOM_ID: strongly-connected-components
+:END:
+- In a directed graph, a *strongly connected component (SCC)* is a maximal set of nodes where every node can reach every other.
+
+- *Kosaraju's algorithm*: (1) DFS on the original graph, recording finish order. (2) Transpose the graph (reverse all edges). (3) DFS on the transposed graph in reverse finish order. Each DFS tree in step 3 is one SCC.
+
+- *When to use*: finding cyclic dependencies, 2-SAT, condensing a directed graph into a DAG of SCCs.
+
+** Approximate Nearest-Neighbour Search for AI
+:PROPERTIES:
+:CUSTOM_ID: approximate-nearest-neighbour-search-for-ai
+:END:
+- Classic graph traversals like BFS and Dijkstra do not just solve coding interviews. They sit directly inside the *vector databases* that power Retrieval-Augmented Generation (RAG), semantic search, and multimodal recommendation across millions or billions of dense embeddings (such as 1536-dimensional vectors from text or image encoders).
+
+- Finding the exact nearest neighbours to a query vector \(\mathbf{q} \in \mathbb{R}^d\) via brute-force distance checks costs \(O(N \cdot d)\), which is far too slow when \(N\) reaches tens of millions, and classical spatial trees (such as k-d trees) collapse to linear scans under the curse of dimensionality. *Approximate Nearest-Neighbour Search (ANNS)* trades a tiny drop in recall (typically targeting 95% to 99% accuracy) for millisecond query latency. Three foundational index families dominate production AI systems.
+
+- *HNSW (Hierarchical Navigable Small World)* (Malkov and Yashunin, 2018) adapts the skip-list idea (file 2) to proximity graphs and serves as the default in-memory engine in vector databases such as Qdrant, Weaviate, Milvus, and pgvector. HNSW stacks multiple graph layers on top of the dataset. Sparse upper layers hold a small subset of nodes connected by long-range edges for fast coarse jumps across the embedding space, while the dense bottom layer contains every vector with tight local neighbourhood edges. A query enters at the top layer, greedily walks to the locally closest node, drops down a layer, and repeats until it finishes with a bounded best-first beam search (parameterised by =efSearch=) at layer 0, achieving logarithmic-like query scaling in practice. The main drawback is RAM usage, because both the raw vectors and the multi-layer adjacency lists must live in memory.
+
+- *IVF-PQ (Inverted File with Product Quantisation)* trades a small amount of recall for dramatic memory compression and fast index builds (popularised in Meta's FAISS library). The *IVF* stage partitions the vector space into \(K\) Voronoi clusters using \(k\)-means so each query only probes the =nprobe= closest centroids instead of the entire dataset. *Product Quantisation (PQ)* splits each \(d\)-dimensional vector into \(m\) short sub-vectors and replaces each sub-vector with a 1-byte centroid ID from a learned codebook (256 centroids per subspace), shrinking vectors by 8x to 32x and letting distances be summed rapidly from small precomputed lookup tables.
+
+- *DiskANN* (Subramanya et al., Microsoft Research, 2019) scales graph-based vector search to billion-vector corpora on a single machine using inexpensive NVMe SSDs instead of terabytes of RAM. Rather than maintaining HNSW's multi-layer hierarchy, DiskANN builds a single-layer *Vamana graph* using an \(\alpha\)-pruning rule that deliberately retains diverse long-range edges so greedy search converges in very few hops. Full-precision vectors and Vamana adjacency lists are co-located on the SSD, while a tiny PQ-compressed copy of the vectors stays in RAM. During search, the engine navigates candidates rapidly using the in-memory PQ codes, fetches full vectors from disk in minimal batched SSD reads, and reranks the top candidates at full precision.
+
+| Index Family     | Primary Storage         | Typical Scale                    | Strengths and Tradeoffs                                                       |
+|------------------+-------------------------+----------------------------------+-------------------------------------------------------------------------------|
+| IVF-PQ           | Compressed RAM          | Millions to billions             | Tiny memory footprint and fast builds, lower recall at strict latency targets |
+| HNSW             | RAM (in-memory)         | Millions to tens of millions     | Lowest query latency and high recall, expensive RAM overhead at billion scale |
+| DiskANN (Vamana) | NVMe SSD plus small RAM | Hundreds of millions to billions | High recall at a fraction of RAM cost, slight SSD read latency                |
+
+--------------
+
+** Common Pitfalls Summary
+:PROPERTIES:
+:CUSTOM_ID: common-pitfalls-summary
+:END:
+| Pitfall                                  | Example                                      | Fix                                          |
+|------------------------------------------+----------------------------------------------+----------------------------------------------|
+| Marking visited on dequeue               | Same node enqueued multiple times            | Mark visited when enqueuing                  |
+| Two-state visited in directed graphs     | Cannot distinguish back edge from cross edge | Use three states: unvisited/in-progress/done |
+| Dijkstra with negative weights           | Incorrect shortest paths                     | Use Bellman-Ford                             |
+| Forgetting =if d > dist[node]: continue= | Processing stale heap entries                | Always skip if current distance is worse     |
+| Grid bounds checking                     | Index out of range                           | =0 <= nr < rows and 0 <= nc < cols=          |
+| Not counting time=0 edge case            | Rotting oranges: no fresh oranges            | Check =fresh == 0= before BFS                |
+| Building directed graph as undirected    | Prerequisites go one way                     | Add edge only in one direction               |
+
+--------------
+
+** Take-Home Problems (NeetCode)
+:PROPERTIES:
+:CUSTOM_ID: take-home-problems-neetcode
+:END:
+*** BFS Patterns
+:PROPERTIES:
+:CUSTOM_ID: bfs-patterns
+:END:
+- [[https://neetcode.io/problems/count-number-of-islands][Number of Islands]] --- grid BFS/DFS
+- [[https://neetcode.io/problems/rotting-fruit][Rotting Oranges]] --- multi-source BFS
+- [[https://neetcode.io/problems/clone-graph][Clone Graph]] --- BFS + hash map for cloning
+- [[https://neetcode.io/problems/pacific-atlantic-water-flow][Pacific Atlantic Water Flow]] --- BFS from both oceans
+- [[https://neetcode.io/problems/word-ladder][Word Ladder]] --- BFS on implicit graph
+
+*** DFS Patterns
+:PROPERTIES:
+:CUSTOM_ID: dfs-patterns
+:END:
+- [[https://neetcode.io/problems/max-area-of-island][Max Area of Island]] --- DFS with area counting
+- [[https://neetcode.io/problems/course-schedule][Course Schedule]] --- cycle detection in directed graph
+- [[https://neetcode.io/problems/course-schedule-ii][Course Schedule II]] --- topological sort
+- [[https://neetcode.io/problems/count-connected-components][Number of Connected Components]] --- DFS or Union-Find
+- [[https://neetcode.io/problems/valid-tree][Graph Valid Tree]] --- connected + no cycle
+
+*** Shortest Paths
+:PROPERTIES:
+:CUSTOM_ID: shortest-paths-1
+:END:
+- [[https://neetcode.io/problems/network-delay-time][Network Delay Time]] --- Dijkstra
+- [[https://neetcode.io/problems/cheapest-flight-path][Cheapest Flights Within K Stops]] --- modified BFS/Bellman-Ford with constraint
+- [[https://neetcode.io/problems/swim-in-rising-water][Swim in Rising Water]] --- binary search + BFS or Dijkstra on grid
+
+*** Advanced
+:PROPERTIES:
+:CUSTOM_ID: advanced
+:END:
+- [[https://neetcode.io/problems/foreign-dictionary][Alien Dictionary]] --- topological sort from character ordering

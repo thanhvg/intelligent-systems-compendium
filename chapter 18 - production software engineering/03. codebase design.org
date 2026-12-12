@@ -1,0 +1,848 @@
+* Codebase Design and Patterns
+:PROPERTIES:
+:CUSTOM_ID: codebase-design-and-patterns
+:END:
+/Good codebase design is what separates a research prototype from production software. This file covers project structure, clean code principles, design patterns relevant to ML, configuration management, logging, API design, and packaging/
+
+- Most ML code starts as a Jupyter notebook. The notebook grows, gets copied, modified, shared, and eventually becomes an unmaintainable tangle of global variables, dead cells, and magic numbers. *Codebase design* is the discipline of organising code so that it remains understandable and modifiable as the project grows.
+
+- This is not about following rules for their own sake. It is about reducing the time between "I want to change X" and "X is changed and working." In a well-designed codebase, that time is minutes. In a poorly designed one, it is days of archaelogy through undocumented spaghetti.
+
+** Project Structure
+:PROPERTIES:
+:CUSTOM_ID: project-structure
+:END:
+- A consistent project layout lets anyone (including future you) navigate the codebase instantly.
+
+#+begin_example
+my_project/
+├── src/my_project/       # source code (importable package)
+│   ├── __init__.py
+│   ├── data/             # data loading and preprocessing
+│   │   ├── __init__.py
+│   │   ├── dataset.py
+│   │   └── transforms.py
+│   ├── models/           # model architectures
+│   │   ├── __init__.py
+│   │   ├── transformer.py
+│   │   └── layers.py
+│   ├── training/         # training loops, optimisers
+│   │   ├── __init__.py
+│   │   ├── trainer.py
+│   │   └── losses.py
+│   └── utils/            # shared utilities
+│       ├── __init__.py
+│       └── logging.py
+├── configs/              # configuration files
+│   ├── base.yaml
+│   └── experiment_1.yaml
+├── scripts/              # entry points (train, evaluate, serve)
+│   ├── train.py
+│   ├── evaluate.py
+│   └── serve.py
+├── tests/                # test files (mirrors src/ structure)
+│   ├── test_dataset.py
+│   ├── test_model.py
+│   └── test_trainer.py
+├── notebooks/            # exploration only (not production code)
+├── pyproject.toml        # project metadata and dependencies
+├── README.md
+├── .gitignore
+└── Dockerfile
+#+end_example
+
+- *=src/= layout*: putting source code under =src/my_project/= prevents accidental imports from the current directory (which masks import errors that would surface in production). Install with =pip install -e .= for development.
+
+- *Monorepo vs multi-repo*: a *monorepo* keeps all related projects in one repository (easier cross-project changes, shared CI). A *multi-repo* gives each project its own repository (cleaner boundaries, independent versioning). Most ML teams start with a monorepo and split later if needed.
+
+- *Scripts vs library*: keep entry points (=train.py=, =evaluate.py=) in =scripts/=. Keep reusable logic in =src/=. A training script should be ~50 lines: parse config, build dataset, build model, build trainer, train. All the complexity lives in the library.
+
+** Clean Code Principles
+:PROPERTIES:
+:CUSTOM_ID: clean-code-principles
+:END:
+- *Naming*: the single most impactful thing you can do. A variable named =x= requires you to read the surrounding code to understand it. A variable named =learning_rate= is self-documenting.
+
+*Python*
+
+#+begin_src python
+# BAD
+def proc(d, n, lr):
+    for i in range(n):
+        for k, v in d.items():
+            v -= lr * g[k]
+
+# GOOD
+def update_parameters(parameters, num_steps, learning_rate):
+    for step in range(num_steps):
+        for name, param in parameters.items():
+            param -= learning_rate * gradients[name]
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+use std::collections::HashMap;
+
+// BAD: cryptic names hide types, units, and intent
+pub fn proc(d: &mut HashMap<String, f64>, g: &HashMap<String, f64>, n: usize, lr: f64) {
+    for _ in 0..n {
+        for (k, v) in d.iter_mut() {
+            if let Some(&grad) = g.get(k) {
+                *v -= lr * grad;
+            }
+        }
+    }
+}
+
+// GOOD: self-documenting names and explicit immutable gradient map
+pub fn update_parameters(
+    parameters: &mut HashMap<String, f64>,
+    gradients: &HashMap<String, f64>,
+    num_steps: usize,
+    learning_rate: f64,
+) {
+    for _step in 0..num_steps {
+        for (name, param) in parameters.iter_mut() {
+            if let Some(&grad) = gradients.get(name) {
+                *param -= learning_rate * grad;
+            }
+        }
+    }
+}
+#+end_src
+
+- *Single Responsibility Principle*: each function/class does one thing. A function called =load_data_and_train_model= is doing two things and should be split. This makes each piece independently testable, reusable, and understandable.
+
+- *DRY (Don't Repeat Yourself)* --- but not prematurely. If you copy-paste code three times, extract it into a function. But do not create an abstraction for code you have used only once. Premature abstraction is worse than duplication: it adds complexity without proven benefit.
+
+*Python*
+
+#+begin_src python
+# Premature abstraction (one use case, over-engineered)
+class AbstractDataTransformPipelineFactory:
+    ...
+
+# Just right (direct, clear, used in three places)
+def normalise_image(image, mean, std):
+    return (image - mean) / std
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+// Premature abstraction (one use case, over-engineered)
+pub trait AbstractDataTransformPipelineFactory<I, O> {
+    fn build(&self) -> Box<dyn Fn(&[I]) -> Vec<O>>;
+}
+
+// Just right (direct, clear, reusable free function)
+pub fn normalise_image(image: &[f32], mean: f32, std: f32) -> Vec<f32> {
+    image.iter().map(|&pixel| (pixel - mean) / std).collect()
+}
+#+end_src
+
+- *Magic numbers*: never use unexplained literal values.
+
+*Python*
+
+#+begin_src python
+# BAD
+if len(batch) > 32:
+    split_batch(batch, 32)
+
+# GOOD
+MAX_BATCH_SIZE = 32
+if len(batch) > MAX_BATCH_SIZE:
+    split_batch(batch, MAX_BATCH_SIZE)
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+// BAD: unexplained literal repeated across call sites
+pub fn chunk_batch_bad<T>(batch: &[T]) -> Vec<&[T]> {
+    if batch.len() > 32 {
+        batch.chunks(32).collect()
+    } else {
+        vec![batch]
+    }
+}
+
+// GOOD: named constant documents the constraint in one place
+pub const MAX_BATCH_SIZE: usize = 32;
+
+pub fn chunk_batch<T>(batch: &[T]) -> Vec<&[T]> {
+    if batch.len() > MAX_BATCH_SIZE {
+        batch.chunks(MAX_BATCH_SIZE).collect()
+    } else {
+        vec![batch]
+    }
+}
+#+end_src
+
+- *Functions should be short*: if a function does not fit on one screen (~30 lines), it is probably doing too much. Extract logical chunks into helper functions with descriptive names. The function body then reads like a high-level summary.
+
+** Design Patterns for ML
+:PROPERTIES:
+:CUSTOM_ID: design-patterns-for-ml
+:END:
+- Design patterns are reusable solutions to common problems. These are the ones most relevant to ML codebases:
+
+- *Factory pattern*: create objects without specifying the exact class. Useful when your config says =model: "transformer"= and you need to instantiate the right class:
+
+*Python*
+
+#+begin_src python
+MODEL_REGISTRY = {
+    "transformer": TransformerModel,
+    "cnn": CNNModel,
+    "mlp": MLPModel,
+}
+
+def build_model(config):
+    model_cls = MODEL_REGISTRY[config["model"]]
+    return model_cls(**config["model_params"])
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+pub trait Model {
+    fn forward(&self, input: &[f32]) -> Vec<f32>;
+}
+
+pub struct ModelConfig {
+    pub kind: String,
+    pub hidden_dim: usize,
+}
+
+pub struct TransformerModel { pub hidden_dim: usize }
+pub struct CnnModel { pub hidden_dim: usize }
+pub struct MlpModel { pub hidden_dim: usize }
+
+impl Model for TransformerModel {
+    fn forward(&self, input: &[f32]) -> Vec<f32> { input.to_vec() }
+}
+impl Model for CnnModel {
+    fn forward(&self, input: &[f32]) -> Vec<f32> { input.to_vec() }
+}
+impl Model for MlpModel {
+    fn forward(&self, input: &[f32]) -> Vec<f32> { input.to_vec() }
+}
+
+pub fn build_model(config: &ModelConfig) -> Result<Box<dyn Model>, String> {
+    match config.kind.as_str() {
+        "transformer" => Ok(Box::new(TransformerModel { hidden_dim: config.hidden_dim })),
+        "cnn" => Ok(Box::new(CnnModel { hidden_dim: config.hidden_dim })),
+        "mlp" => Ok(Box::new(MlpModel { hidden_dim: config.hidden_dim })),
+        other => Err(format!("unknown model kind: {other}")),
+    }
+}
+#+end_src
+
+- This decouples the training script from specific model implementations. Adding a new model means adding one line to the registry, not modifying the training loop.
+
+- *Strategy pattern*: swap algorithms at runtime. Useful for losses, optimisers, schedulers:
+
+*Python*
+
+#+begin_src python
+LOSS_FUNCTIONS = {
+    "mse": nn.MSELoss,
+    "cross_entropy": nn.CrossEntropyLoss,
+    "focal": FocalLoss,
+}
+
+loss_fn = LOSS_FUNCTIONS[config["loss"]]()
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+pub trait LossFn {
+    fn compute(&self, preds: &[f64], targets: &[f64]) -> f64;
+}
+
+pub struct MseLoss;
+pub struct CrossEntropyLoss;
+pub struct FocalLoss { pub gamma: f64 }
+
+impl LossFn for MseLoss {
+    fn compute(&self, preds: &[f64], targets: &[f64]) -> f64 {
+        let sum: f64 = preds.iter().zip(targets).map(|(p, t)| (p - t).powi(2)).sum();
+        sum / preds.len().max(1) as f64
+    }
+}
+
+impl LossFn for CrossEntropyLoss {
+    fn compute(&self, preds: &[f64], targets: &[f64]) -> f64 {
+        let sum: f64 = preds.iter().zip(targets)
+            .map(|(p, t)| -t * p.clamp(1e-12, 1.0).ln())
+            .sum();
+        sum / preds.len().max(1) as f64
+    }
+}
+
+impl LossFn for FocalLoss {
+    fn compute(&self, preds: &[f64], targets: &[f64]) -> f64 {
+        let sum: f64 = preds.iter().zip(targets)
+            .map(|(p, t)| {
+                let pt = p.clamp(1e-12, 1.0);
+                -t * (1.0 - pt).powf(self.gamma) * pt.ln()
+            })
+            .sum();
+        sum / preds.len().max(1) as f64
+    }
+}
+
+pub fn build_loss(name: &str) -> Result<Box<dyn LossFn>, String> {
+    match name {
+        "mse" => Ok(Box::new(MseLoss)),
+        "cross_entropy" => Ok(Box::new(CrossEntropyLoss)),
+        "focal" => Ok(Box::new(FocalLoss { gamma: 2.0 })),
+        other => Err(format!("unknown loss function: {other}")),
+    }
+}
+#+end_src
+
+- *Observer pattern* (callbacks/hooks): let modules react to events without tight coupling. Training frameworks (PyTorch Lightning, Keras) use callbacks extensively:
+
+*Python*
+
+#+begin_src python
+class EarlyStopping:
+    def __init__(self, patience=5):
+        self.patience = patience
+        self.best_loss = float('inf')
+        self.counter = 0
+
+    def on_epoch_end(self, epoch, val_loss):
+        if val_loss < self.best_loss:
+            self.best_loss = val_loss
+            self.counter = 0
+        else:
+            self.counter += 1
+            if self.counter >= self.patience:
+                return "stop"
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+#[derive(Debug, PartialEq, Eq)]
+pub enum ControlFlow {
+    Continue,
+    Stop,
+}
+
+pub trait Callback {
+    fn on_epoch_end(&mut self, epoch: usize, val_loss: f64) -> ControlFlow;
+}
+
+pub struct EarlyStopping {
+    patience: usize,
+    best_loss: f64,
+    counter: usize,
+}
+
+impl EarlyStopping {
+    pub fn new(patience: usize) -> Self {
+        Self { patience, best_loss: f64::INFINITY, counter: 0 }
+    }
+}
+
+impl Callback for EarlyStopping {
+    fn on_epoch_end(&mut self, _epoch: usize, val_loss: f64) -> ControlFlow {
+        if val_loss < self.best_loss {
+            self.best_loss = val_loss;
+            self.counter = 0;
+            ControlFlow::Continue
+        } else {
+            self.counter += 1;
+            if self.counter >= self.patience {
+                ControlFlow::Stop
+            } else {
+                ControlFlow::Continue
+            }
+        }
+    }
+}
+#+end_src
+
+- *Dependency injection*: pass dependencies into a function/class rather than creating them inside. This makes testing easy (inject a mock) and configuration flexible:
+
+*Python*
+
+#+begin_src python
+# BAD: hard-coded dependency
+class Trainer:
+    def __init__(self):
+        self.logger = WandbLogger()  # cannot test without W&B
+
+# GOOD: injected dependency
+class Trainer:
+    def __init__(self, logger):
+        self.logger = logger  # can inject any logger, including a mock
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+pub trait MetricLogger {
+    fn log(&mut self, key: &str, value: f64);
+}
+
+pub struct WandbLogger;
+impl MetricLogger for WandbLogger {
+    fn log(&mut self, key: &str, value: f64) {
+        println!("[wandb] {key}={value:.4}");
+    }
+}
+
+// BAD: hard-coded concrete dependency — cannot test without W&B
+pub struct RigidTrainer {
+    logger: WandbLogger,
+}
+
+impl RigidTrainer {
+    pub fn new() -> Self {
+        Self { logger: WandbLogger }
+    }
+
+    pub fn record_loss(&mut self, loss: f64) {
+        self.logger.log("loss", loss);
+    }
+}
+
+// GOOD: generic over any MetricLogger (static dispatch, zero overhead)
+pub struct Trainer<L: MetricLogger> {
+    logger: L,
+}
+
+impl<L: MetricLogger> Trainer<L> {
+    pub fn new(logger: L) -> Self {
+        Self { logger }
+    }
+
+    pub fn record_loss(&mut self, loss: f64) {
+        self.logger.log("loss", loss);
+    }
+}
+#+end_src
+
+** Configuration Management
+:PROPERTIES:
+:CUSTOM_ID: configuration-management
+:END:
+- Hard-coding hyperparameters, file paths, and model settings makes experiments unreproducible and modifications painful. *Externalise configuration* into files.
+
+- *YAML* is the most common format for ML configs:
+
+#+begin_src yaml
+# configs/experiment_1.yaml
+model:
+  name: transformer
+  d_model: 512
+  n_heads: 8
+  n_layers: 6
+
+training:
+  batch_size: 64
+  learning_rate: 3e-4
+  max_epochs: 100
+  early_stopping_patience: 10
+
+data:
+  train_path: /data/train.parquet
+  val_path: /data/val.parquet
+  max_seq_length: 512
+#+end_src
+
+- *Hydra* (Facebook) is a configuration framework that supports composition (merge base config with experiment-specific overrides), command-line overrides (=python train.py training.lr=1e-3=), and multi-run (sweep over hyperparameters).
+
+- *argparse* is simpler for scripts with a few parameters:
+
+*Python*
+
+#+begin_src python
+import argparse
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--lr", type=float, default=3e-4)
+parser.add_argument("--batch-size", type=int, default=64)
+parser.add_argument("--config", type=str, default="configs/base.yaml")
+args = parser.parse_args()
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+// Stdlib CLI parsing (for larger CLIs, use `clap` with `#[derive(Parser)]`)
+#[derive(Debug)]
+pub struct TrainArgs {
+    pub lr: f64,
+    pub batch_size: usize,
+    pub config: String,
+}
+
+impl Default for TrainArgs {
+    fn default() -> Self {
+        Self {
+            lr: 3e-4,
+            batch_size: 64,
+            config: "configs/base.yaml".to_string(),
+        }
+    }
+}
+
+impl TrainArgs {
+    pub fn parse<I: IntoIterator<Item = String>>(iter: I) -> Result<Self, String> {
+        let mut args = Self::default();
+        let mut it = iter.into_iter();
+        while let Some(flag) = it.next() {
+            match flag.as_str() {
+                "--lr" => {
+                    let val = it.next().ok_or("missing value for --lr")?;
+                    args.lr = val.parse().map_err(|_| format!("invalid --lr: {val}"))?;
+                }
+                "--batch-size" => {
+                    let val = it.next().ok_or("missing value for --batch-size")?;
+                    args.batch_size = val
+                        .parse()
+                        .map_err(|_| format!("invalid --batch-size: {val}"))?;
+                }
+                "--config" => {
+                    args.config = it.next().ok_or("missing value for --config")?;
+                }
+                other => return Err(format!("unknown flag: {other}")),
+            }
+        }
+        Ok(args)
+    }
+}
+#+end_src
+
+- *Best practice*: have a base config with all defaults, and per-experiment configs that override only what changes. Track every experiment's config alongside its results.
+
+** Logging and Observability
+:PROPERTIES:
+:CUSTOM_ID: logging-and-observability
+:END:
+- =print= statements are for debugging. *Logging* is for production:
+
+*Python*
+
+#+begin_src python
+import logging
+
+logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
+
+logger.debug("Batch loaded: %d samples", len(batch))     # noisy, for debugging
+logger.info("Epoch %d: loss=%.4f, lr=%.6f", epoch, loss, lr)  # normal operation
+logger.warning("GPU memory >90%%, consider reducing batch size")
+logger.error("Failed to load checkpoint: %s", path)       # recoverable error
+logger.critical("CUDA out of memory, aborting")            # fatal
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+// Minimal level-filtered logger (in production, use the `tracing` or `log` crate)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Level {
+    Debug,
+    Info,
+    Warn,
+    Error,
+    Critical,
+}
+
+pub struct Logger {
+    module: &'static str,
+    min_level: Level,
+}
+
+impl Logger {
+    pub const fn new(module: &'static str, min_level: Level) -> Self {
+        Self { module, min_level }
+    }
+
+    pub fn log(&self, level: Level, message: std::fmt::Arguments<'_>) {
+        if level >= self.min_level {
+            eprintln!("[{level:?}] {}: {message}", self.module);
+        }
+    }
+}
+
+pub fn demo_logging(batch_len: usize, epoch: usize, loss: f64, lr: f64, path: &str) {
+    let logger = Logger::new(module_path!(), Level::Info);
+    logger.log(Level::Debug, format_args!("Batch loaded: {batch_len} samples"));
+    logger.log(Level::Info, format_args!("Epoch {epoch}: loss={loss:.4}, lr={lr:.6}"));
+    logger.log(Level::Warn, format_args!("GPU memory >90%, consider reducing batch size"));
+    logger.log(Level::Error, format_args!("Failed to load checkpoint: {path}"));
+    logger.log(Level::Critical, format_args!("CUDA out of memory, aborting"));
+}
+#+end_src
+
+- *Why not print*: logging supports levels (filter out debug messages in production), formatting (timestamps, module names), and handlers (write to file, send to monitoring system) without changing the logging calls.
+
+- *Structured logging* outputs machine-parseable formats (JSON) alongside human-readable messages. This enables searching and alerting on specific fields:
+
+*Python*
+
+#+begin_src python
+logger.info("training_step", extra={
+    "epoch": 5, "step": 1200, "loss": 0.0342, "lr": 2.1e-4
+})
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+// Structured JSON log record (in production, pair `tracing::info!` with a JSON subscriber)
+pub struct StepMetrics {
+    pub epoch: usize,
+    pub step: usize,
+    pub loss: f64,
+    pub lr: f64,
+}
+
+pub fn log_training_step(m: &StepMetrics) {
+    println!(
+        r#"{{"level":"INFO","event":"training_step","epoch":{},"step":{},"loss":{:.4},"lr":{:.2e}}}"#,
+        m.epoch, m.step, m.loss, m.lr
+    );
+}
+#+end_src
+
+** API Design
+:PROPERTIES:
+:CUSTOM_ID: api-design
+:END:
+- If your model will be used by other services (a web app, a mobile app, another ML pipeline), it needs an *API* (Application Programming Interface).
+
+- *REST APIs* use HTTP methods: =GET= to read, =POST= to create/predict, =PUT= to update, =DELETE= to remove. Endpoints follow resource-based naming:
+
+#+begin_example
+POST /api/v1/predict          # send input, get prediction
+GET  /api/v1/models           # list available models
+GET  /api/v1/models/{id}      # get model details
+POST /api/v1/models/{id}/predict  # predict with a specific model
+#+end_example
+
+- *FastAPI* is the go-to Python framework for ML serving:
+
+*Python*
+
+#+begin_src python
+from fastapi import FastAPI
+from pydantic import BaseModel
+
+app = FastAPI()
+
+class PredictRequest(BaseModel):
+    text: str
+
+class PredictResponse(BaseModel):
+    label: str
+    confidence: float
+
+@app.post("/predict", response_model=PredictResponse)
+async def predict(request: PredictRequest):
+    result = model.predict(request.text)
+    return PredictResponse(label=result.label, confidence=result.score)
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+use std::sync::Arc;
+use axum::{Json, Router, extract::State, routing::post};
+use serde::{Deserialize, Serialize};
+
+pub struct Prediction {
+    pub label: String,
+    pub score: f32,
+}
+
+pub trait Classifier: Send + Sync {
+    fn predict(&self, text: &str) -> Prediction;
+}
+
+#[derive(Deserialize)]
+pub struct PredictRequest {
+    pub text: String,
+}
+
+#[derive(Serialize)]
+pub struct PredictResponse {
+    pub label: String,
+    pub confidence: f32,
+}
+
+async fn predict(
+    State(model): State<Arc<dyn Classifier>>,
+    Json(request): Json<PredictRequest>,
+) -> Json<PredictResponse> {
+    let result = model.predict(&request.text);
+    Json(PredictResponse {
+        label: result.label,
+        confidence: result.score,
+    })
+}
+
+pub fn build_router(model: Arc<dyn Classifier>) -> Router {
+    Router::new()
+        .route("/predict", post(predict))
+        .with_state(model)
+}
+#+end_src
+
+- FastAPI auto-generates API documentation (Swagger UI at =/docs=), validates input/output with Pydantic models, and supports async for high throughput.
+
+- *gRPC* is faster than REST for internal service-to-service communication. It uses Protocol Buffers (binary serialisation, smaller and faster than JSON) and supports streaming. Used by TensorFlow Serving, Triton Inference Server, and many microservice architectures.
+
+** Packaging and Distribution
+:PROPERTIES:
+:CUSTOM_ID: packaging-and-distribution
+:END:
+- Making your code installable as a package lets others (and your own scripts) import it cleanly:
+
+#+begin_src toml
+# pyproject.toml
+[project]
+name = "my-ml-project"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.0",
+    "jax>=0.4",
+    "pydantic>=2.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "ruff", "mypy"]
+
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.backends._legacy:_Backend"
+#+end_src
+
+#+begin_src sh
+pip install -e ".[dev]"    # install in editable mode with dev dependencies
+#+end_src
+
+- *Editable install* (=-e=): changes to your source code are immediately reflected without reinstalling. Essential during development.
+
+- *Pinning dependencies*: =requirements.txt= with exact versions (=torch==2.2.1=, not =torch>=2.0=) ensures reproducibility. Use =pip freeze > requirements.txt= to capture your current environment. For more sophisticated dependency management, use =uv=, =poetry=, or =pip-tools=.
+
+** Working with AI Coding Agents
+:PROPERTIES:
+:CUSTOM_ID: working-with-ai-coding-agents
+:END:
+- AI coding agents (Claude Code, GitHub Copilot, Cursor, etc.) are now part of the professional engineering workflow. Used well, they dramatically accelerate development. Used poorly, they introduce subtle bugs, erode your understanding of your own codebase, and create a false sense of productivity.
+
+- The right mental model: *an agent is a fast but inexperienced pair programmer*. It can write code quickly, knows syntax and standard patterns, and has read more documentation than you ever will. But it does not understand your specific system, your business constraints, your edge cases, or the /why/ behind your design decisions. You are the senior engineer; the agent is the junior. You direct, review, and take responsibility.
+
+*** When Agents Excel
+:PROPERTIES:
+:CUSTOM_ID: when-agents-excel
+:END:
+- *Boilerplate and scaffolding*: generating Dockerfiles, CI configs, test fixtures, data class definitions, argparse setups. These follow well-known patterns and are tedious to write by hand. Let the agent generate them, then review for correctness.
+
+- *Writing tests*: describe the function's behaviour, and the agent generates test cases. It often catches edge cases you would miss (empty input, negative values, Unicode). Always read the generated tests --- they verify your assumptions, not just your code.
+
+- *Refactoring*: "extract this block into a function," "convert this class to use dataclasses," "add type hints to this module." Mechanical transformations where the intent is clear and the risk of subtle errors is low.
+
+- *Exploration and prototyping*: "write a quick script to benchmark inference latency" or "show me how to use the HuggingFace tokeniser API." The agent gets you a working starting point faster than reading documentation.
+
+- *Documentation and docstrings*: the agent can generate documentation from your code structure. Review for accuracy, but the grunt work is automated.
+
+- *Debugging assistance*: paste an error traceback and ask for diagnosis. The agent can often identify the root cause and suggest a fix, especially for common issues (shape mismatches, import errors, CUDA out of memory).
+
+*** When to NOT Rely on Agents
+:PROPERTIES:
+:CUSTOM_ID: when-to-not-rely-on-agents
+:END:
+- *Novel architecture decisions*: if you are designing a new training pipeline, the agent will give you a generic answer. It does not know your data constraints, latency requirements, or team expertise. Use the agent to implement the design you have already thought through.
+
+- *Security-critical code*: authentication, encryption, input sanitisation. The agent may generate code that looks correct but has subtle vulnerabilities (SQL injection, insecure defaults, timing attacks). Security code should be written by someone who understands the threat model, and reviewed by someone else.
+
+- *Performance-critical inner loops*: the agent will write correct but naive code. For GPU kernels, memory-critical data structures, or latency-sensitive serving paths, you need to understand the hardware constraints (chapter 16, chapter 19) and optimise deliberately.
+
+- *Code you don't understand*: if the agent generates 200 lines and you cannot explain what each line does, do not commit it. You are now maintaining code you do not understand, and when it breaks (it will), you cannot debug it. This is the most common and most dangerous failure mode.
+
+*** The Review Discipline
+:PROPERTIES:
+:CUSTOM_ID: the-review-discipline
+:END:
+- *Always read every line* of generated code before committing. This is not optional. The agent's code is a draft, not a finished product. Treat it exactly like a pull request from a colleague: review it critically.
+
+- *What to check*:
+
+  - *Correctness*: does it actually do what you asked? Agents often solve a subtly different problem than the one you intended.
+  - *Edge cases*: does it handle empty inputs, None values, negative numbers, very large inputs? Agents frequently omit edge case handling.
+  - *Hallucinated APIs*: the agent may call functions or use parameters that do not exist, especially for newer or less common libraries. Verify that every API call is real.
+  - *Over-engineering*: agents tend to produce more code than necessary. A 50-line solution to a 10-line problem adds complexity without benefit. Simplify ruthlessly.
+  - *Security*: hardcoded secrets, unsanitised user input, insecure defaults. The agent does not think adversarially.
+  - *Style consistency*: does the generated code match your project's conventions (naming, patterns, error handling)?
+
+*** How to Write Good Prompts
+:PROPERTIES:
+:CUSTOM_ID: how-to-write-good-prompts
+:END:
+- The quality of the agent's output is directly proportional to the quality of your instruction. Vague prompts get vague code.
+
+- *Bad*: "write a data loader"
+
+- *Good*: "write a PyTorch DataLoader for a CSV file with columns 'text' and 'label'. Tokenise the text using the HuggingFace tokeniser 'bert-base-uncased' with max_length=512. Return input_ids, attention_mask, and label as tensors. Handle the case where the CSV has missing values in the label column by skipping those rows."
+
+- *Provide context*: tell the agent about your project structure, existing code, constraints, and conventions. The more context, the better the output.
+
+- *Specify constraints*: "use only the standard library," "must work with Python 3.10," "do not use global variables," "follow the existing pattern in =src/models/transformer.py=."
+
+- *Ask for explanations*: "implement X and explain the key design decisions." This forces the agent to articulate its reasoning, making it easier for you to spot flawed assumptions.
+
+*** Modern Agent Engineering Practices
+:PROPERTIES:
+:CUSTOM_ID: modern-agent-engineering-practices
+:END:
+- Treating an agent as a pair programmer is only half the story. Modern engineering teams get far more reliable results by shaping the environment around the agent rather than relying on clever one-off prompts. Four practices have become standard across professional codebases.
+
+- *Context engineering and repository instruction files.* Instead of repeating the same architectural rules in every chat, teams check in a concise repository guide (such as an =AGENTS.md= file or modular rule files) alongside the code. Good instruction files stay short and actionable. They document directory layout, build and test commands, naming conventions, and known traps, while leaving full details in referenced docs so the agent's context window stays focused rather than cluttered with irrelevant noise.
+
+- *Standardised tool protocols such as MCP.* Early coding assistants were trapped inside a chat box and relied on humans copying error logs, database schemas, and tickets back and forth. Open protocols like the *Model Context Protocol (MCP)* give agents a uniform, permissioned way to read documentation, query issue trackers, inspect schemas, and check CI status directly. Separating tool integrations behind a standard protocol replaces brittle ad-hoc glue code and makes capabilities portable across different editors and agent harnesses.
+
+- *Verification-first and test-driven loops.* Agents improve dramatically when they have a fast, deterministic oracle to run against. Writing a failing unit test, a type signature, or a reproducible bug script first turns an open-ended request into a concrete target. The agent can then edit code, run the test suite, read the exact failure output, and iterate until every check passes, shifting your effort from manual line-by-line steering to reviewing clear specifications and final diffs.
+
+- *Isolated sandboxing.* Autonomous agents routinely execute shell commands, install packages, and refactor multiple files. Running those tool calls inside a container, an ephemeral virtual machine, or an isolated =git worktree= with least-privilege credentials ensures a mistaken command cannot damage your host machine or reach production data. Network access, filesystem writes, and destructive commands should require explicit approval or remain restricted by default.
+
+*** Using Quality Gates to Catch Agent Mistakes
+:PROPERTIES:
+:CUSTOM_ID: using-quality-gates-to-catch-agent-mistakes
+:END:
+- Your existing quality infrastructure (file 04) catches agent errors just as well as human errors:
+
+  - *Type checking (mypy)*: catches hallucinated API signatures and type mismatches.
+  - *Linting (ruff)*: catches unused imports, undefined variables, and style violations.
+  - *Tests (pytest)*: if the agent's code passes your test suite, it is more likely correct. If you do not have tests, write them /before/ asking the agent to implement the feature (test-driven development works especially well with agents).
+  - *CI pipeline*: runs all of the above automatically on every commit.
+
+- The combination of "agent writes code" + "quality gates verify it" is more productive than either alone. The agent is fast but sloppy; the gates are thorough but do not write code. Together, you get speed and correctness.
+
+*** The Productivity Trap
+:PROPERTIES:
+:CUSTOM_ID: the-productivity-trap
+:END:
+- The biggest risk of coding agents is *the illusion of productivity*. You can generate 500 lines of code in 10 minutes. But if you spend 2 hours debugging those 500 lines because you did not understand them, you were slower than writing 200 lines yourself in 30 minutes.
+
+- True productivity with agents comes from:
+
+  1. *Staying in control*: you decide the architecture, the agent fills in the implementation.
+  2. *Understanding what is generated*: if you cannot explain it, rewrite it or ask the agent to simplify.
+  3. *Investing in quality gates*: tests, types, and linting amortise their cost across every agent interaction.
+  4. *Using the agent for your weaknesses*: if you are great at algorithms but slow at writing tests, let the agent write tests. If you are fast at UI code but unfamiliar with database queries, let the agent draft the SQL. Play to your strengths, delegate your gaps.
+
+- The engineers who get the most out of coding agents are the ones who already know how to code well. The agent amplifies your existing skill; it does not replace it. Understanding data structures, algorithms, system design, and software engineering (this entire chapter) is what lets you direct the agent effectively and evaluate its output critically.

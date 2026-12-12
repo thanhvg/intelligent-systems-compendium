@@ -1,0 +1,892 @@
+* 3D Equivariant Models and Quantum Chemistry
+:PROPERTIES:
+:CUSTOM_ID: 3d-equivariant-models-and-quantum-chemistry
+:END:
+/To predict how a molecule folds, vibrates, or reacts at atomic resolution, we need the quantum mechanical energy landscape that pulls every atom through space. This file explores potential energy surfaces, why machine learning interatomic potentials bridge quantum accuracy and classical speed, how \(E(3)\) symmetry and automatic differentiation guarantee energy-conserving forces, and how architectures evolved from SchNet to PaiNN, NequIP, and MACE./
+
+** The Potential Energy Surface Intuition
+:PROPERTIES:
+:CUSTOM_ID: the-potential-energy-surface-intuition
+:END:
+- Picture a tiny glass marble released on a rugged mountain range. Gravity immediately pulls the marble downhill into the nearest valley, where it settles into a stable resting spot. To cross from one valley into a deeper neighbouring valley, the marble needs a thermal kick strong enough to climb over the mountain pass separating them.
+
+- Every molecule in nature obeys this exact geometric picture on its *Potential Energy Surface (PES)*. Under the Born-Oppenheimer approximation (because light electrons rearrange thousands of times faster than heavy atomic nuclei), the total potential energy of an \(N\)-atom system reduces to a single smooth scalar landscape over nuclear coordinates \(\mathbf{r}_1, \dots, \mathbf{r}_N \in \mathbb{R}^3\) and atomic numbers \(Z_1, \dots, Z_N\).
+
+\[E = E(\mathbf{r}_1, \dots, \mathbf{r}_N;\, Z_1, \dots, Z_N)\]
+
+- Every topological feature of that high-dimensional landscape has a direct chemical meaning.
+  - *Local minima (valleys)* are stable 3D molecular conformers or crystal structures where net atomic forces vanish.
+  - *The global minimum* is the thermodynamically most stable shape or ground-state polymorph.
+  - *Saddle points (mountain passes)* are *transition states*, and their barrier height \(\Delta E^{\ddagger}\) controls exponentially how fast a chemical reaction proceeds.
+  - *The steepness of the slope* determines the exact force pulling each atom at every femtosecond of motion.
+
+[[../images/potential_energy_surface_mlip.svg]]
+
+** Quantum Accuracy Versus Classical Speed
+:PROPERTIES:
+:CUSTOM_ID: quantum-accuracy-versus-classical-speed
+:END:
+- If the Potential Energy Surface dictates all of chemistry, why not simply compute \(E(\mathbf{r}_1, \dots, \mathbf{r}_N)\) from first principles at every simulation step? The answer lies in a punishing computational wall.
+
+- Solving the many-body Schrödinger equation directly grows exponentially with the number of electrons. *Density Functional Theory (DFT)* (which earned Walter Kohn the 1998 Nobel Prize) brilliantly sidesteps the giant many-electron wavefunction by expressing ground-state energy as a functional of the 3D electron density. Even so, standard Kohn-Sham DFT scales roughly as \(O(N^3)\) with system size \(N\). Doubling the number of atoms makes each step eight times slower. In practice, quantum molecular dynamics with DFT is confined to a few hundred atoms simulated for tens of picoseconds, far too small and brief to watch a drug unbind from a protein or lithium ions diffuse through a battery cathode.
+
+- At the opposite corner sit *classical force fields* (such as AMBER, CHARMM, and OPLS). They treat chemical bonds as fixed harmonic springs, angles as stiff hinges, and non-bonded atoms as hard spheres carrying static point charges. Classical force fields scale cleanly as \(O(N)\) and simulate millions of atoms for microseconds, yet they pay a steep physical price. Because bonds are wired in as unbreakable springs and electron clouds cannot shift, classical force fields cannot simulate chemical reactions (bond breaking or formation) and struggle with metallic bonding, catalysis, and electronic polarisation.
+
+- *Machine Learning Interatomic Potentials (MLIPs)* shatter this century-old trade-off. Rather than solving quantum equations from scratch on every femtosecond step, we generate a focused training dataset of DFT snapshots (energies and forces across diverse geometries), train a symmetry-respecting neural network to approximate the PES locally inside a cutoff radius \(r_{\text{cut}}\), and decompose total energy as a sum of learnable atomic contributions.
+
+\[E_\theta(\mathbf{r}_1, \dots, \mathbf{r}_N) = \sum_{i=1}^{N} \varepsilon_\theta\bigl(\mathcal{N}_i(r_{\text{cut}})\bigr)\]
+
+- Because each atom interacts only with neighbours inside \(r_{\text{cut}}\) (typically \(5\) to \(6\,\text{\AA}\)), evaluation scales linearly as \(O(N)\) while retaining near-DFT accuracy across bond breaking, catalysis, and complex alloys. The speedup routinely reaches \(10^3\) to \(10^6\) times faster than raw DFT.
+
+** E(3) and SE(3) Symmetry and Energy-Conserving Forces
+:PROPERTIES:
+:CUSTOM_ID: e3-and-se3-symmetry-and-energy-conserving-forces
+:END:
+- Imagine placing a warm mug of tea on a kitchen table, then sliding it across the room and turning it ninety degrees. The temperature of the tea (a scalar quantity) stays completely identical, while the direction the mug handle points (a 3D vector) rotates rigidly with the mug.
+
+- Physical space has no preferred origin and no preferred "north" direction, so any trustworthy MLIP must obey *Euclidean symmetry* (building directly on geometric deep learning in chapter 15). Let \(\mathbf{t} \in \mathbb{R}^3\) be any translation and \(R \in SO(3)\) be any 3D rotation (or \(R \in O(3)\) including reflections for achiral potential energies).
+
+  - *Scalar invariance* demands that shifting or rotating all atoms leaves the total potential energy strictly unchanged.
+  - *Vector equivariance* demands that atomic forces rotate by the exact same rotation matrix \(R\) and ignore translations completely.
+
+\[E(R\mathbf{r}_1 + \mathbf{t}, \dots, R\mathbf{r}_N + \mathbf{t}) = E(\mathbf{r}_1, \dots, \mathbf{r}_N)\]
+
+\[\mathbf{F}_i(R\mathbf{r}_1 + \mathbf{t}, \dots, R\mathbf{r}_N + \mathbf{t}) = R\,\mathbf{F}_i(\mathbf{r}_1, \dots, \mathbf{r}_N)\]
+
+- One tempting shortcut is to train a neural network head to predict the \(3N\) force numbers directly without differentiating an energy. Why is that dangerous in molecular dynamics? An arbitrary vector field generally has nonzero *curl* (\(\nabla \times \mathbf{F} \neq \mathbf{0}\)), meaning a simulated molecule can travel around a closed loop and return to its starting shape with /more/ kinetic energy than it began with, violating conservation of energy until the simulation literally explodes.
+
+- Instead, principled MLIPs predict the scalar potential energy \(E_\theta\) and compute forces analytically as its negative spatial gradient via *reverse-mode automatic differentiation* (=jax.grad=, directly from chapter 03).
+
+\[\mathbf{F}_i = -\nabla_{\mathbf{r}_i} E_\theta(\mathbf{r}_1, \dots, \mathbf{r}_N)\]
+
+[[../images/se3_equivariant_forces.svg]]
+
+- Differentiating an invariant scalar energy hands us three deep physical guarantees for free. First, by the chain rule, the gradient of an \(E(3)\)-invariant scalar is /automatically/ \(E(3)\)-equivariant. Second, the resulting force field is mathematically curl-free, conserving total mechanical energy during long simulations. Third, translation invariance guarantees that all internal forces cancel out (\(\sum_{i=1}^N \mathbf{F}_i = \mathbf{0}\)), enforcing Newton's third law automatically!
+
+- Even better, every single DFT snapshot provides one scalar energy plus \(3N\) force components. Training jointly on energies and forces (*force matching*) multiplies the supervision signal by \(3N + 1\) per quantum calculation.
+
+\[\mathcal{L}(\theta) = \lambda_E \bigl(E_\theta - E_{\text{DFT}}\bigr)^2 + \frac{\lambda_F}{3N} \sum_{i=1}^{N} \bigl\|\mathbf{F}_{i,\theta} - \mathbf{F}_{i,\text{DFT}}\bigr\|_2^2\]
+
+** Architectural Evolution from Invariant to Higher-Order Equivariant Models
+:PROPERTIES:
+:CUSTOM_ID: architectural-evolution-from-invariant-to-higher-order-equivariant-models
+:END:
+- Over the last decade, MLIP architectures have evolved through three clear generations, each unlocking dramatically better sample efficiency by letting richer directional geometry flow inside the hidden layers.
+
+*** Generation 1, Invariant Pairwise Models (SchNet)
+:PROPERTIES:
+:CUSTOM_ID: generation-1-invariant-pairwise-models-schnet
+:END:
+- *SchNet* (Schütt et al., 2017) achieves exact \(E(3)\) invariance in the simplest possible way, feeding the network /only/ pairwise interatomic distances \(d_{ij} = \|\mathbf{r}_j - \mathbf{r}_i\|\). Each distance is expanded into smooth radial basis functions (RBFs) that modulate continuous-filter message passing (chapter 15). SchNet is compact and fast, yet because a single message-passing hop discards all bond angles and relative directions, it struggles to distinguish subtly different 3D arrangements that share similar neighbour distances.
+
+*** Generation 2, Directional Vector Models (PaiNN)
+:PROPERTIES:
+:CUSTOM_ID: generation-2-directional-vector-models-painn
+:END:
+- *PaiNN* (Polarisable Atom Interaction Neural Network, Schütt et al., 2021) gives every atom a pair of internal representations, combining ordinary invariant scalar channels \(\mathbf{s}_i \in \mathbb{R}^F\) with equivariant 3D vector channels \(\mathbf{v}_i \in \mathbb{R}^{F \times 3}\). Think of equipping each atom with a bundle of tiny compass needles that spin smoothly whenever the molecule rotates.
+
+- During message passing, neighbour scalars scale the unit displacement vectors \(\hat{\mathbf{r}}_{ij} = (\mathbf{r}_j - \mathbf{r}_i) / d_{ij}\) to update \(\mathbf{v}_i\), while inner products \(\langle \mathbf{v}_i, \mathbf{v}_i \rangle\) feed angular information cleanly back into the scalar track without breaking rotational symmetry. PaiNN captures directional physics at near-SchNet speed and dramatically lowers force errors.
+
+*** Generation 3, Higher-Order Tensor-Product Models (NequIP and MACE)
+:PROPERTIES:
+:CUSTOM_ID: generation-3-higher-order-tensor-product-models-nequip-and-mace
+:END:
+- Why stop at scalars (\(\ell = 0\)) and vectors (\(\ell = 1\))? Electron orbitals themselves come in \(s\) (\(\ell=0\)), \(p\) (\(\ell=1\)), \(d\) (\(\ell=2\)), and \(f\) (\(\ell=3\)) angular symmetries. Higher-order equivariant networks expand relative directions \(\hat{\mathbf{r}}_{ij}\) in *spherical harmonics* \(Y_\ell^m(\hat{\mathbf{r}}_{ij})\) and couple features through *Clebsch-Gordan tensor products*, the exact algebra quantum physicists use to combine angular momenta.
+  - *NequIP* (Batzner et al., 2022) demonstrated that stacking \(E(3)\)-equivariant tensor-product message passing layers cuts required DFT training data by up to 1,000-fold compared with invariant models, reaching quantum force accuracy from only a few hundred snapshots.
+  - *MACE* (Batatia et al., 2022) took a crucial further leap by merging equivariant message passing with the *Atomic Cluster Expansion (ACE)*. Standard GNNs build 2-body messages per hop and rely on 5 or 6 deep layers to approximate multi-atom correlations, which expands the receptive field awkwardly and slows multi-GPU parallelisation. MACE constructs explicit *high body-order* (\(\nu\)-body, typically 4-body) equivariant tensor contractions /inside every single layer/. With rich many-body geometry resolved locally, MACE achieves state-of-the-art accuracy in just 2 layers, running far faster on large periodic materials.
+
+** Accelerating Molecular Dynamics and Materials Discovery
+:PROPERTIES:
+:CUSTOM_ID: accelerating-molecular-dynamics-and-materials-discovery
+:END:
+- Once trained, an MLIP plugs straight into *Velocity Verlet molecular dynamics*, stepping nuclear positions \(\mathbf{r}_i\) and velocities \(\mathbf{v}_i\) forward in tiny increments \(\Delta t \approx 1\text{ fs}\) using Newton's second law \(\mathbf{a}_i = \mathbf{F}_i / m_i\).
+
+\[\mathbf{r}_i(t + \Delta t) = \mathbf{r}_i(t) + \mathbf{v}_i(t)\,\Delta t + \frac{1}{2}\mathbf{a}_i(t)\,\Delta t^2\]
+
+\[\mathbf{v}_i(t + \Delta t) = \mathbf{v}_i(t) + \frac{1}{2}\bigl(\mathbf{a}_i(t) + \mathbf{a}_i(t + \Delta t)\bigr)\,\Delta t\]
+
+- Because Velocity Verlet is *symplectic* (time-reversible and phase-space volume preserving) and our autodiff forces are strictly conservative, total energy stays rock-steady over millions of steps, letting scientists measure ionic conductivity in solid-state batteries, crack propagation in alloys, and catalytic reaction barriers at realistic temperatures.
+
+- Even more exciting is the rise of *universal foundation MLIPs* such as *MACE-MP-0*, *CHGNet*, *M3GNet*, and *MatterSim*. Pretrained across millions of inorganic crystals and trajectories spanning nearly the entire periodic table (from repositories like the Materials Project), these foundation potentials run stable reactive simulations out of the box across unfamiliar chemistries, slashing months of bespoke DFT dataset generation down to hours of lightweight fine-tuning.
+
+** Take-Home
+:PROPERTIES:
+:CUSTOM_ID: take-home
+:END:
+- The Potential Energy Surface \(E(\mathbf{r}_1, \dots, \mathbf{r}_N)\) acts like a mountain landscape whose valleys are stable 3D shapes, whose passes are reaction barriers, and whose negative slopes are atomic forces.
+- DFT offers quantum accuracy yet scales as \(O(N^3)\), while classical force fields scale as \(O(N)\) yet cannot break bonds; MLIPs bridge both regimes by learning local quantum energies at \(O(N)\) cost.
+- Differentiating an \(E(3)\)-invariant scalar energy via automatic differentiation (=jax.grad=) automatically yields \(E(3)\)-equivariant, energy-conserving forces that obey Newton's third law.
+- MLIP architectures progressed from distance-only invariant models (SchNet) to scalar-vector models (PaiNN) and spherical tensor-product many-body models (NequIP, MACE) for dramatic gains in data efficiency and speed.
+- Universal foundation MLIPs trained across the periodic table now power rapid crystal relaxation, catalyst design, and nanosecond-scale reactive molecular dynamics.
+
+** Coding Tasks (use CoLab or notebook)
+:PROPERTIES:
+:CUSTOM_ID: coding-tasks-use-colab-or-notebook
+:END:
+1. Build an \(E(3)\)-invariant neural pairwise potential in JAX, obtain atomic forces automatically via =jax.grad=, and verify numerically under a random 3D rotation \(R \in SO(3)\) and translation \(\mathbf{t}\) that energy is strictly invariant, forces rotate equivariantly, and total net force sums to zero.
+
+   *PyTorch*
+
+   #+begin_src python
+   import torch
+   import torch.nn.functional as F
+   import matplotlib.pyplot as plt
+
+   def init_potential(seed, n_rbf=12, hidden=16):
+       g = torch.Generator().manual_seed(seed)
+       return {
+           "centers": torch.linspace(0.8, 4.0, n_rbf),
+           "W1": torch.randn((n_rbf, hidden), generator=g) * 0.35,
+           "b1": torch.zeros((hidden,)),
+           "W2": torch.randn((hidden, 1), generator=g) * 0.35,
+       }
+
+   def invariant_energy(params, coords):
+       """E(3)-invariant total potential energy summed over distinct atom pairs."""
+       N = coords.shape[0]
+       diff = coords[:, None, :] - coords[None, :, :]
+       eye = torch.eye(N, dtype=coords.dtype)
+       mask = 1.0 - eye
+       dist = torch.sqrt((diff ** 2).sum(dim=-1) + eye)
+       rbf = torch.exp(-2.5 * (dist[..., None] - params["centers"]) ** 2)
+       z = rbf @ params["W1"] + params["b1"]
+       h = F.silu(z)
+       pair_e = (h @ params["W2"]).squeeze(-1) + 0.25 / (dist ** 4)
+       return 0.5 * (pair_e * mask).sum()
+
+   def forces_fn(params, coords):
+       c = coords.detach().clone().requires_grad_(True)
+       energy = invariant_energy(params, c)
+       return -torch.autograd.grad(energy, c)[0]
+
+   g = torch.Generator().manual_seed(3)
+   params = init_potential(3)
+   coords = torch.tensor([[0.0, 0.0, 0.0], [1.15, 0.35, -0.20],
+                          [-0.95, 0.80, 0.40], [0.20, -1.10, 0.75]])
+
+   # Sample a proper random 3D rotation R in SO(3) via QR decomposition
+   Q, _ = torch.linalg.qr(torch.randn((3, 3), generator=g))
+   R = Q * (-1.0 if torch.linalg.det(Q) < 0 else 1.0)
+   t = torch.randn((3,), generator=g) * 5.0
+   coords_rot = coords @ R.T + t
+
+   E_orig, E_rot = invariant_energy(params, coords), invariant_energy(params, coords_rot)
+   F_orig, F_rot = forces_fn(params, coords), forces_fn(params, coords_rot)
+   e_err = (E_orig - E_rot).abs().item()
+   f_err = (F_rot - F_orig @ R.T).abs().max().item()
+   net_force = torch.linalg.norm(F_orig.sum(dim=0)).item()
+   print(f"Energy err: {e_err:.2e} | Force equiv err: {f_err:.2e} | Net force: {net_force:.2e}")
+
+   fig, ax = plt.subplots(figsize=(7.0, 3.6))
+   labels = ["Energy Invariance", "Force Equivariance", "Net Force (3rd Law)"]
+   errs = [max(e_err, 1e-8), max(f_err, 1e-8), max(net_force, 1e-8)]
+   ax.bar(labels, errs, color=["#27ae60", "#3498db", "#9b59b6"], width=0.5)
+   ax.set_yscale("log"); ax.set_ylim(1e-9, 1e-2)
+   ax.set_ylabel("Absolute Symmetry Error (log scale)")
+   ax.set_title("Exact E(3) Symmetry & Conservation via Autodiff in PyTorch")
+   plt.tight_layout(); plt.show()
+   #+end_src
+
+   *JAX*
+
+   #+begin_src python
+   import jax
+   import jax.numpy as jnp
+   import matplotlib.pyplot as plt
+
+   def init_potential(key, n_rbf=12, hidden=16):
+       k1, k2 = jax.random.split(key)
+       return {
+           "centers": jnp.linspace(0.8, 4.0, n_rbf),
+           "W1": jax.random.normal(k1, (n_rbf, hidden)) * 0.35,
+           "b1": jnp.zeros((hidden,)),
+           "W2": jax.random.normal(k2, (hidden, 1)) * 0.35,
+       }
+
+   def invariant_energy(params, coords):
+       """E(3)-invariant total potential energy summed over distinct atom pairs."""
+       N = coords.shape[0]
+       diff = coords[:, None, :] - coords[None, :, :]
+       mask = 1.0 - jnp.eye(N)
+       dist = jnp.sqrt(jnp.sum(diff ** 2, axis=-1) + jnp.eye(N))
+       rbf = jnp.exp(-2.5 * (dist[..., None] - params["centers"]) ** 2)
+       z = jnp.dot(rbf, params["W1"]) + params["b1"]
+       h = z * jax.nn.sigmoid(z)
+       pair_e = jnp.squeeze(jnp.dot(h, params["W2"]), axis=-1) + 0.25 / (dist ** 4)
+       return 0.5 * jnp.sum(pair_e * mask)
+
+   forces_fn = lambda params, coords: -jax.grad(invariant_energy, argnums=1)(params, coords)
+
+   key = jax.random.PRNGKey(3)
+   k_p, k_r, k_t = jax.random.split(key, 3)
+   params = init_potential(k_p)
+   coords = jnp.array([[0.0, 0.0, 0.0], [1.15, 0.35, -0.20],
+                       [-0.95, 0.80, 0.40], [0.20, -1.10, 0.75]])
+
+   # Sample a proper random 3D rotation R in SO(3) via QR decomposition
+   Q, _ = jnp.linalg.qr(jax.random.normal(k_r, (3, 3)))
+   R = Q * jnp.where(jnp.linalg.det(Q) < 0, -1.0, 1.0)
+   t = jax.random.normal(k_t, (3,)) * 5.0
+   coords_rot = jnp.dot(coords, R.T) + t
+
+   E_orig, E_rot = invariant_energy(params, coords), invariant_energy(params, coords_rot)
+   F_orig, F_rot = forces_fn(params, coords), forces_fn(params, coords_rot)
+   e_err = float(jnp.abs(E_orig - E_rot))
+   f_err = float(jnp.max(jnp.abs(F_rot - jnp.dot(F_orig, R.T))))
+   net_force = float(jnp.linalg.norm(jnp.sum(F_orig, axis=0)))
+   print(f"Energy err: {e_err:.2e} | Force equiv err: {f_err:.2e} | Net force: {net_force:.2e}")
+
+   fig, ax = plt.subplots(figsize=(7.0, 3.6))
+   labels = ["Energy Invariance", "Force Equivariance", "Net Force (3rd Law)"]
+   errs = [max(e_err, 1e-8), max(f_err, 1e-8), max(net_force, 1e-8)]
+   ax.bar(labels, errs, color=["#27ae60", "#3498db", "#9b59b6"], width=0.5)
+   ax.set_yscale("log"); ax.set_ylim(1e-9, 1e-2)
+   ax.set_ylabel("Absolute Symmetry Error (log scale)")
+   ax.set_title("Exact E(3) Symmetry & Conservation via Autodiff in JAX")
+   plt.tight_layout(); plt.show()
+   #+end_src
+
+   *Jacobi (Rust)*
+
+   #+begin_src rust
+   use jacobi::io::plot::Figure;
+   use jacobi::prelude::*;
+
+   #[module]
+   struct PairPotential {
+       centers: Tensor,
+       w1: Tensor,
+       b1: Tensor,
+       w2: Tensor,
+   }
+
+   impl PairPotential {
+       fn new(n_rbf: usize, hidden: usize) -> Self {
+           Self {
+               centers: Tensor::linspace(0.8, 4.0, n_rbf),
+               w1: Tensor::randn(&[n_rbf, hidden]) * 0.35,
+               b1: Tensor::zeros(&[hidden]),
+               w2: Tensor::randn(&[hidden, 1]) * 0.35,
+           }
+       }
+
+       fn energy(&self, coords: &Tensor) -> Tensor {
+           let n = coords.shape()[0];
+           let diff = coords.unsqueeze(1) - coords.unsqueeze(0);
+           let eye = Tensor::eye(n);
+           let mask = 1.0 - &eye;
+           let dist = ((&diff * &diff).sum_axis(2) + &eye).sqrt();
+           let delta = dist.unsqueeze(2) - self.centers.unsqueeze(0).unsqueeze(0);
+           let rbf = (-2.5 * (&delta * &delta)).exp();
+           let h = (rbf.matmul(&self.w1) + &self.b1).silu();
+           let pair_e = h.matmul(&self.w2).squeeze(2) + 0.25 / dist.powf(4.0);
+           0.5 * (&pair_e * &mask).sum()
+       }
+
+       fn forces(&self, coords: &Tensor) -> Tensor {
+           -grad(|c| self.energy(&c), coords)
+       }
+   }
+
+   fn main() -> Result<()> {
+       manual_seed(3);
+       let pot = PairPotential::new(12, 16);
+       let coords = Tensor::from_f32(&[
+            0.0,   0.0,   0.0,
+            1.15,  0.35, -0.20,
+           -0.95,  0.80,  0.40,
+            0.20, -1.10,  0.75,
+       ], &[4, 3]);
+
+       // Proper random 3D rotation R in SO(3) via QR decomposition
+       let (q, _) = Tensor::randn(&[3, 3]).qr();
+       let r = &q * q.det().sign();
+       let t = Tensor::randn(&[1, 3]) * 5.0;
+       let coords_rot = coords.matmul(&r.transpose()) + &t;
+
+       let e_orig = pot.energy(&coords);
+       let e_rot = pot.energy(&coords_rot);
+       let f_orig = pot.forces(&coords);
+       let f_rot = pot.forces(&coords_rot);
+
+       let e_err = (&e_orig - &e_rot).abs().item()?;
+       let f_err = (&f_rot - f_orig.matmul(&r.transpose())).abs().max().item()?;
+       let net_force = f_orig.sum_axis(0).norm().item()?;
+       println!("Energy err: {e_err:.2e} | Force equiv err: {f_err:.2e} | Net force: {net_force:.2e}");
+
+       let x = Tensor::from_f32(&[0.0, 1.0, 2.0], &[3]);
+       let errs = Tensor::from_f32(&[e_err.max(1e-8), f_err.max(1e-8), net_force.max(1e-8)], &[3]);
+       Figure::new()
+           .title("Exact E(3) Symmetry & Conservation via Autodiff")
+           .xlabel("Metric (0=Energy, 1=Force Equiv, 2=Net Force)")
+           .ylabel("Absolute Symmetry Error")
+           .bar(&x, &errs, Some("Error"))?
+           .save_svg("e3_symmetry.svg")?;
+       Ok(())
+   }
+   #+end_src
+
+2. Train a miniature SchNet-like MLIP on synthetic 3-atom molecular snapshots from a ground-truth anharmonic Morse potential, comparing *energy-only training* against *joint energy + force matching* to observe the dramatic gain in force accuracy when data is scarce.
+
+   *PyTorch*
+
+   #+begin_src python
+   import torch
+   import matplotlib.pyplot as plt
+
+   # Ground-truth anharmonic Morse potential for a 3-atom molecule
+   def true_morse_energy(coords, D_e=1.8, a=1.6, r_eq=1.35):
+       diff = coords[:, None, :] - coords[None, :, :]
+       eye = torch.eye(3, dtype=coords.dtype)
+       dist = torch.sqrt((diff ** 2).sum(dim=-1) + eye)
+       mask = 1.0 - eye
+       morse = D_e * (1.0 - torch.exp(-a * (dist - r_eq))) ** 2
+       return 0.5 * (morse * mask).sum()
+
+   def batch_energy_and_forces(X):
+       X_req = X.detach().clone().requires_grad_(True)
+       energies = torch.stack([true_morse_energy(c) for c in X_req])
+       forces = -torch.autograd.grad(energies.sum(), X_req)[0]
+       return energies.detach(), forces.detach()
+
+   base = torch.tensor([[0.0, 0.0, 0.0], [1.35, 0.0, 0.0], [0.675, 1.17, 0.0]])
+   g = torch.Generator().manual_seed(42)
+   X_tr = base[None, :, :] + 0.16 * torch.randn((18, 3, 3), generator=g)
+   X_te = base[None, :, :] + 0.16 * torch.randn((40, 3, 3), generator=g)
+
+   E_tr, F_tr = batch_energy_and_forces(X_tr)
+   E_te, F_te = batch_energy_and_forces(X_te)
+
+   centers = torch.linspace(0.7, 2.4, 10)
+   gamma = 4.5
+
+   def pair_basis_energy(coords):
+       diff = coords[:, None, :] - coords[None, :, :]
+       eye = torch.eye(3)
+       dist = torch.sqrt((diff ** 2).sum(dim=-1) + eye)
+       mask = 1.0 - eye
+       rbf = torch.exp(-gamma * (dist[..., None] - centers) ** 2)
+       return 0.5 * (rbf * mask[..., None]).sum(dim=(0, 1))
+
+   def pair_basis_force(coords):
+       diff = coords[:, None, :] - coords[None, :, :]
+       eye = torch.eye(3)
+       dist = torch.sqrt((diff ** 2).sum(dim=-1) + eye)
+       mask = (1.0 - eye)[..., None]
+       rbf = torch.exp(-gamma * (dist[..., None] - centers) ** 2)
+       dphi_dr = -2.0 * gamma * (dist[..., None] - centers) * rbf * mask
+       unit = diff / dist[..., None]
+       return -(unit[:, :, :, None] * dphi_dr[:, :, None, :]).sum(dim=1)
+
+   Phi_E_tr = torch.stack([pair_basis_energy(c) for c in X_tr])
+   Phi_F_tr = torch.stack([pair_basis_force(c) for c in X_tr])
+   Phi_F_te = torch.stack([pair_basis_force(c) for c in X_te])
+
+   def train_mlip(force_weight, n_steps=200, lr=0.004):
+       w = torch.zeros(10, requires_grad=True)
+       bias = torch.zeros(1, requires_grad=True)
+       test_f_mae = []
+       for step in range(n_steps):
+           e_pred = Phi_E_tr @ w + bias[0]
+           f_pred = torch.einsum("nijc,c->nij", Phi_F_tr, w)
+           loss = ((e_pred - E_tr) ** 2).mean() + force_weight * ((f_pred - F_tr) ** 2).mean() + 1e-4 * (w ** 2).sum()
+           gw, gb = torch.autograd.grad(loss, (w, bias))
+           with torch.no_grad():
+               w -= lr * gw
+               bias -= lr * gb
+           if step % 20 == 0 or step == n_steps - 1:
+               with torch.no_grad():
+                   f_p = torch.einsum("nijc,c->nij", Phi_F_te, w)
+                   test_f_mae.append((f_p - F_te).abs().mean().item())
+       return test_f_mae
+
+   mae_energy_only = train_mlip(force_weight=0.0)
+   mae_force_match = train_mlip(force_weight=2.0)
+
+   print(f"Final Test Force MAE (Energy-only training): {mae_energy_only[-1]:.4f}")
+   print(f"Final Test Force MAE (Energy + Force match): {mae_force_match[-1]:.4f}")
+
+   steps = list(range(0, 200, 20)) + [199]
+   fig, ax = plt.subplots(figsize=(7.2, 4.0))
+   ax.plot(steps, mae_energy_only, "o--", color="#e74c3c", lw=2, label="Energy-Only Supervision")
+   ax.plot(steps, mae_force_match, "s-", color="#27ae60", lw=2.2, label="Energy + Force Matching")
+   ax.set_xlabel("Gradient Step")
+   ax.set_ylabel("Test Force MAE (eV / Angstrom)")
+   ax.set_title("Force Matching Slashes Error on 18 Small-Data DFT Snapshots")
+   ax.legend()
+   plt.tight_layout()
+   plt.show()
+   #+end_src
+
+   *JAX*
+
+   #+begin_src python
+   import jax
+   import jax.numpy as jnp
+   import matplotlib.pyplot as plt
+
+   # Ground-truth anharmonic Morse potential for a 3-atom molecule
+   def true_morse_energy(coords, D_e=1.8, a=1.6, r_eq=1.35):
+       diff = coords[:, None, :] - coords[None, :, :]
+       dist = jnp.sqrt(jnp.sum(diff ** 2, axis=-1) + jnp.eye(3))
+       mask = 1.0 - jnp.eye(3)
+       morse = D_e * (1.0 - jnp.exp(-a * (dist - r_eq))) ** 2
+       return 0.5 * jnp.sum(morse * mask)
+
+   true_force_fn = lambda c: -jax.grad(true_morse_energy)(c)
+
+   # Generate 18 training snapshots and 40 test snapshots near equilibrium triangle
+   base = jnp.array([[0.0, 0.0, 0.0], [1.35, 0.0, 0.0], [0.675, 1.17, 0.0]])
+   key = jax.random.PRNGKey(42)
+   k_tr, k_te, k_init = jax.random.split(key, 3)
+   X_tr = base[None, :, :] + 0.16 * jax.random.normal(k_tr, (18, 3, 3))
+   X_te = base[None, :, :] + 0.16 * jax.random.normal(k_te, (40, 3, 3))
+
+   E_tr = jax.vmap(true_morse_energy)(X_tr)
+   F_tr = jax.vmap(true_force_fn)(X_tr)
+   E_te = jax.vmap(true_morse_energy)(X_te)
+   F_te = jax.vmap(true_force_fn)(X_te)
+
+   centers = jnp.linspace(0.7, 2.4, 10)
+   gamma = 4.5
+
+   def pair_basis_energy(coords):
+       """RBF basis sums per snapshot (shape: (10,)) for an E(3)-invariant pair potential."""
+       diff = coords[:, None, :] - coords[None, :, :]
+       dist = jnp.sqrt(jnp.sum(diff ** 2, axis=-1) + jnp.eye(3))
+       mask = 1.0 - jnp.eye(3)
+       rbf = jnp.exp(-gamma * (dist[..., None] - centers) ** 2)
+       return 0.5 * jnp.sum(rbf * mask[..., None], axis=(0, 1))
+
+   def pair_basis_force(coords):
+       """Exact analytic force basis d(-E_k)/dr (shape: (3, 3, 10)) matching -jax.grad."""
+       diff = coords[:, None, :] - coords[None, :, :]            # r_i - r_j
+       dist = jnp.sqrt(jnp.sum(diff ** 2, axis=-1) + jnp.eye(3))
+       mask = (1.0 - jnp.eye(3))[..., None]
+       rbf = jnp.exp(-gamma * (dist[..., None] - centers) ** 2)
+       dphi_dr = -2.0 * gamma * (dist[..., None] - centers) * rbf * mask
+       unit = diff / dist[..., None]
+       # F_i = -sum_{j!=i} dphi/dr_ij * (r_i - r_j)/r_ij
+       return -jnp.sum(unit[:, :, :, None] * dphi_dr[:, :, None, :], axis=1)
+
+   # Precompute design matrices for fast energy-only vs energy+force matching
+   Phi_E_tr = jax.vmap(pair_basis_energy)(X_tr)                  # (18, 10)
+   Phi_F_tr = jax.vmap(pair_basis_force)(X_tr)                   # (18, 3, 3, 10)
+   Phi_F_te = jax.vmap(pair_basis_force)(X_te)                   # (40, 3, 3, 10)
+
+   def train_mlip(force_weight, n_steps=200, lr=0.004):
+       w = jnp.zeros((10,))
+       bias = jnp.array([0.0])
+
+       def loss_fn(w_, b_):
+           e_pred = jnp.dot(Phi_E_tr, w_) + b_[0]
+           f_pred = jnp.einsum("nijc,c->nij", Phi_F_tr, w_)
+           le = jnp.mean((e_pred - E_tr) ** 2)
+           lf = jnp.mean((f_pred - F_tr) ** 2)
+           return le + force_weight * lf + 1e-4 * jnp.sum(w_ ** 2)
+
+       grad_fn = jax.grad(loss_fn, argnums=(0, 1))
+       test_f_mae = []
+       for step in range(n_steps):
+           gw, gb = grad_fn(w, bias)
+           w, bias = w - lr * gw, bias - lr * gb
+           if step % 20 == 0 or step == n_steps - 1:
+               f_p = jnp.einsum("nijc,c->nij", Phi_F_te, w)
+               test_f_mae.append(float(jnp.mean(jnp.abs(f_p - F_te))))
+       return test_f_mae
+
+   mae_energy_only = train_mlip(force_weight=0.0)
+   mae_force_match = train_mlip(force_weight=2.0)
+
+   print(f"Final Test Force MAE (Energy-only training): {mae_energy_only[-1]:.4f}")
+   print(f"Final Test Force MAE (Energy + Force match): {mae_force_match[-1]:.4f}")
+
+   steps = list(range(0, 200, 20)) + [199]
+   fig, ax = plt.subplots(figsize=(7.2, 4.0))
+   ax.plot(steps, mae_energy_only, "o--", color="#e74c3c", lw=2, label="Energy-Only Supervision")
+   ax.plot(steps, mae_force_match, "s-", color="#27ae60", lw=2.2, label="Energy + Force Matching")
+   ax.set_xlabel("Gradient Step")
+   ax.set_ylabel("Test Force MAE (eV / Angstrom)")
+   ax.set_title("Force Matching Slashes Error on 18 Small-Data DFT Snapshots")
+   ax.legend()
+   plt.tight_layout()
+   plt.show()
+   #+end_src
+
+   *Jacobi (Rust)*
+
+   #+begin_src rust
+   use jacobi::io::plot::Figure;
+   use jacobi::prelude::*;
+
+   fn true_morse_energy(coords: &Tensor) -> Tensor {
+       let diff = coords.unsqueeze(1) - coords.unsqueeze(0);
+       let eye = Tensor::eye(3);
+       let dist = ((&diff * &diff).sum_axis(2) + &eye).sqrt();
+       let mask = 1.0 - &eye;
+       let term = 1.0 - (-1.6 * (&dist - 1.35)).exp();
+       let morse = 1.8 * (&term * &term);
+       0.5 * (&morse * &mask).sum()
+   }
+
+   fn pair_basis_energy(coords: &Tensor, centers: &Tensor, gamma: f64) -> Tensor {
+       let diff = coords.unsqueeze(1) - coords.unsqueeze(0);
+       let eye = Tensor::eye(3);
+       let dist = ((&diff * &diff).sum_axis(2) + &eye).sqrt();
+       let mask = (1.0 - &eye).unsqueeze(2);
+       let delta = dist.unsqueeze(2) - centers.unsqueeze(0).unsqueeze(0);
+       let rbf = (-gamma * (&delta * &delta)).exp();
+       0.5 * (&rbf * &mask).sum_axes(&[0, 1])
+   }
+
+   fn pair_basis_force(coords: &Tensor, centers: &Tensor, gamma: f64) -> Tensor {
+       let diff = coords.unsqueeze(1) - coords.unsqueeze(0);
+       let eye = Tensor::eye(3);
+       let dist = ((&diff * &diff).sum_axis(2) + &eye).sqrt();
+       let mask = (1.0 - &eye).unsqueeze(2);
+       let delta = dist.unsqueeze(2) - centers.unsqueeze(0).unsqueeze(0);
+       let rbf = (-gamma * (&delta * &delta)).exp();
+       let dphi_dr = (-2.0 * gamma) * &delta * &rbf * &mask;
+       let unit = &diff / dist.unsqueeze(2);
+       -(unit.unsqueeze(3) * dphi_dr.unsqueeze(2)).sum_axis(1)
+   }
+
+   fn train_mlip(
+       phi_e_tr: &Tensor, phi_f_tr: &Tensor, e_tr: &Tensor, f_tr: &Tensor,
+       phi_f_te: &Tensor, f_te: &Tensor, force_weight: f64,
+   ) -> Result<Vec<f32>> {
+       let mut w = Tensor::zeros(&[10]);
+       let mut bias = Tensor::scalar(0.0);
+       let lr = 0.004;
+       let (pe, pf, et, ft) = (phi_e_tr.clone(), phi_f_tr.clone(), e_tr.clone(), f_tr.clone());
+       let step_fn = jit(move |(w, bias): (Tensor, Tensor)| {
+           let (gw, gb) = grad(|(w_, b_): (Tensor, Tensor)| {
+               let e_pred = pe.matmul(&w_.unsqueeze(1)).squeeze(1) + &b_;
+               let f_pred = einsum("nijc,c->nij", &[&pf, &w_]);
+               nn::mse_loss(&e_pred, &et)
+                   + force_weight * nn::mse_loss(&f_pred, &ft)
+                   + 1e-4 * (&w_ * &w_).sum()
+           }, &(w.clone(), bias.clone()));
+           (&w - lr * &gw, &bias - lr * &gb)
+       });
+
+       let mut mae_hist = Vec::new();
+       for step in 0..200 {
+           (w, bias) = step_fn.call((w, bias))?;
+           if step % 20 == 0 || step == 199 {
+               let f_p = einsum("nijc,c->nij", &[phi_f_te, &w]);
+               mae_hist.push(nn::l1_loss(&f_p, f_te).item()?);
+           }
+       }
+       Ok(mae_hist)
+   }
+
+   fn main() -> Result<()> {
+       manual_seed(42);
+       let base = Tensor::from_f32(&[0.0, 0.0, 0.0, 1.35, 0.0, 0.0, 0.675, 1.17, 0.0], &[1, 3, 3]);
+       let x_tr = &base + 0.16 * Tensor::randn(&[18, 3, 3]);
+       let x_te = &base + 0.16 * Tensor::randn(&[40, 3, 3]);
+
+       let e_tr = vmap(|c: Tensor| true_morse_energy(&c), &x_tr);
+       let f_tr = vmap(|c: Tensor| -grad(|r| true_morse_energy(&r), &c), &x_tr);
+       let f_te = vmap(|c: Tensor| -grad(|r| true_morse_energy(&r), &c), &x_te);
+
+       let centers = Tensor::linspace(0.7, 2.4, 10);
+       let phi_e_tr = vmap(|c: Tensor| pair_basis_energy(&c, &centers, 4.5), &x_tr);
+       let phi_f_tr = vmap(|c: Tensor| pair_basis_force(&c, &centers, 4.5), &x_tr);
+       let phi_f_te = vmap(|c: Tensor| pair_basis_force(&c, &centers, 4.5), &x_te);
+
+       let mae_e = train_mlip(&phi_e_tr, &phi_f_tr, &e_tr, &f_tr, &phi_f_te, &f_te, 0.0)?;
+       let mae_ef = train_mlip(&phi_e_tr, &phi_f_tr, &e_tr, &f_tr, &phi_f_te, &f_te, 2.0)?;
+
+       println!("Final Test Force MAE (Energy-only training): {:.4}", mae_e.last().unwrap());
+       println!("Final Test Force MAE (Energy + Force match): {:.4}", mae_ef.last().unwrap());
+
+       let steps_vec: Vec<f32> = (0..200).step_by(20).chain(std::iter::once(199)).map(|s| s as f32).collect();
+       let steps = Tensor::from_f32(&steps_vec, &[steps_vec.len()]);
+       Figure::new()
+           .title("Force Matching Slashes Error on 18 Small-Data DFT Snapshots")
+           .xlabel("Gradient Step")
+           .ylabel("Test Force MAE (eV / Angstrom)")
+           .plot(&steps, &Tensor::from_f32(&mae_e, &[mae_e.len()]), Some("Energy-Only"))?
+           .plot(&steps, &Tensor::from_f32(&mae_ef, &[mae_ef.len()]), Some("Energy + Force Matching"))?
+           .save_svg("force_matching.svg")?;
+       Ok(())
+   }
+   #+end_src
+
+3. Implement a PaiNN-style scalar-vector equivariant interaction layer (verifying vector equivariance) and run a 200-step Velocity Verlet molecular dynamics simulation using autodiff forces from a differentiable potential to verify tight total-energy conservation.
+
+   *PyTorch*
+
+   #+begin_src python
+   import torch
+   import torch.nn.functional as F
+   import matplotlib.pyplot as plt
+
+   # Part A: PaiNN-style scalar + vector equivariant message layer
+   def painn_layer(s, v, coords, W_s, W_v):
+       """Update scalar features s (N, F) and equivariant vectors v (N, F, 3)."""
+       N = coords.shape[0]
+       r_ij = coords[None, :, :] - coords[:, None, :]
+       dist = torch.sqrt((r_ij ** 2).sum(dim=-1, keepdim=True) + 1e-8)
+       mask = (1.0 - torch.eye(N))[:, :, None]
+       r_hat = (r_ij / dist) * mask
+       decay = torch.exp(-0.6 * dist) * mask
+
+       phi_s = F.silu(s @ W_s)
+       phi_v = F.silu(s @ W_v)
+       ds = (decay * phi_s[None, :, :]).sum(dim=1)
+       dv = (decay[:, :, :, None] * phi_v[None, :, :, None] * r_hat[:, :, None, :]).sum(dim=1)
+
+       v_new = v + dv
+       s_new = s + ds + 0.1 * (v_new ** 2).sum(dim=-1)
+       return s_new, v_new
+
+   g = torch.Generator().manual_seed(11)
+   W_s = torch.randn((6, 6), generator=g) * 0.3
+   W_v = torch.randn((6, 6), generator=g) * 0.3
+   s0 = torch.randn((3, 6), generator=g)
+   v0 = torch.zeros((3, 6, 3))
+   r0 = torch.tensor([[0.0, 0.0, 0.0], [1.45, 0.10, 0.0], [0.60, 1.25, 0.15]])
+
+   Q, _ = torch.linalg.qr(torch.randn((3, 3), generator=g))
+   R = Q * (-1.0 if torch.linalg.det(Q) < 0 else 1.0)
+   s_a, v_a = painn_layer(s0, v0, r0, W_s, W_v)
+   s_b, v_b = painn_layer(s0, torch.einsum("ij,nfj->nfi", R, v0), r0 @ R.T, W_s, W_v)
+   v_rot_err = (v_b - torch.einsum("ij,nfj->nfi", R, v_a)).abs().max().item()
+   print(f"PaiNN vector feature equivariance error: {v_rot_err:.2e}")
+
+   # Part B: Velocity Verlet MD using autodiff conservative forces
+   def morse_pes(r):
+       diff = r[:, None, :] - r[None, :, :]
+       eye = torch.eye(3, dtype=r.dtype)
+       dist = torch.sqrt((diff ** 2).sum(dim=-1) + eye)
+       mask = 1.0 - eye
+       return 0.5 * ((1.5 * (1.0 - torch.exp(-1.5 * (dist - 1.35))) ** 2) * mask).sum()
+
+   def force_fn(r):
+       r_req = r.detach().clone().requires_grad_(True)
+       return -torch.autograd.grad(morse_pes(r_req), r_req)[0]
+
+   dt, mass = 0.025, 1.0
+   r = r0.clone()
+   vel = torch.tensor([[0.12, -0.08, 0.02], [-0.07, 0.14, -0.05], [-0.05, -0.06, 0.03]])
+   acc = force_fn(r) / mass
+
+   pot_hist, kin_hist, tot_hist, bond01_hist = [], [], [], []
+   for _ in range(200):
+       pe = morse_pes(r).item()
+       ke = (0.5 * mass * (vel ** 2).sum()).item()
+       pot_hist.append(pe)
+       kin_hist.append(ke)
+       tot_hist.append(pe + ke)
+       bond01_hist.append(torch.linalg.norm(r[1] - r[0]).item())
+
+       r_next = r + vel * dt + 0.5 * acc * (dt ** 2)
+       acc_next = force_fn(r_next) / mass
+       vel = vel + 0.5 * (acc + acc_next) * dt
+       r, acc = r_next, acc_next
+
+   drift = max(abs(e - tot_hist[0]) for e in tot_hist)
+   print(f"Total energy drift across 200 Verlet steps: {drift:.2e}")
+
+   steps = (torch.arange(200) * dt).numpy()
+   fig, axes = plt.subplots(1, 2, figsize=(11.2, 4.0))
+   axes[0].plot(steps, pot_hist, color="#3498db", lw=1.8, label="Potential E")
+   axes[0].plot(steps, kin_hist, color="#e74c3c", lw=1.8, label="Kinetic K")
+   axes[0].plot(steps, tot_hist, color="#27ae60", lw=2.2, label="Total (E + K)")
+   axes[0].set_xlabel("Simulation Time (a.u.)"); axes[0].set_ylabel("Energy")
+   axes[0].set_title(f"Energy Conservation with Autodiff Forces (Drift = {drift:.1e})")
+   axes[0].legend()
+   axes[1].plot(steps, bond01_hist, color="#9b59b6", lw=2.0)
+   axes[1].axhline(1.35, color="#666", ls="--", lw=1.2, label="Equilibrium Bond Length")
+   axes[1].set_xlabel("Simulation Time (a.u.)"); axes[1].set_ylabel("Atom 0-1 Distance (Angstroms)")
+   axes[1].set_title("Anharmonic Molecular Vibration Trajectory")
+   axes[1].legend(); plt.tight_layout(); plt.show()
+   #+end_src
+
+   *JAX*
+
+   #+begin_src python
+   import jax
+   import jax.numpy as jnp
+   import matplotlib.pyplot as plt
+
+   # Part A: PaiNN-style scalar + vector equivariant message layer
+   def painn_layer(s, v, coords, W_s, W_v):
+       """Update scalar features s (N, F) and equivariant vectors v (N, F, 3)."""
+       N = coords.shape[0]
+       r_ij = coords[None, :, :] - coords[:, None, :]            # (N, N, 3)
+       dist = jnp.sqrt(jnp.sum(r_ij ** 2, axis=-1, keepdims=True) + 1e-8)
+       mask = (1.0 - jnp.eye(N))[:, :, None]
+       r_hat = (r_ij / dist) * mask                              # unit vectors
+       decay = jnp.exp(-0.6 * dist) * mask
+
+       # Scalar message + directional vector message along unit vectors r_hat
+       zs = jnp.dot(s, W_s)
+       zv = jnp.dot(s, W_v)
+       phi_s = zs * jax.nn.sigmoid(zs)                           # (N, F)
+       phi_v = zv * jax.nn.sigmoid(zv)                           # (N, F)
+       ds = jnp.sum(decay * phi_s[None, :, :], axis=1)
+       dv = jnp.sum(decay[:, :, :, None] * phi_v[None, :, :, None] * r_hat[:, :, None, :], axis=1)
+
+       # Couple updated vectors back into scalars via invariant dot product ||v||^2
+       v_new = v + dv
+       s_new = s + ds + 0.1 * jnp.sum(v_new ** 2, axis=-1)
+       return s_new, v_new
+
+   key = jax.random.PRNGKey(11)
+   k1, k2, k3, k4 = jax.random.split(key, 4)
+   W_s = jax.random.normal(k1, (6, 6)) * 0.3
+   W_v = jax.random.normal(k2, (6, 6)) * 0.3
+   s0 = jax.random.normal(k3, (3, 6))
+   v0 = jnp.zeros((3, 6, 3))
+   r0 = jnp.array([[0.0, 0.0, 0.0], [1.45, 0.10, 0.0], [0.60, 1.25, 0.15]])
+
+   # Check exact vector equivariance under random SO(3) rotation
+   Q, _ = jnp.linalg.qr(jax.random.normal(k4, (3, 3)))
+   R = Q * jnp.where(jnp.linalg.det(Q) < 0, -1.0, 1.0)
+   s_a, v_a = painn_layer(s0, v0, r0, W_s, W_v)
+   s_b, v_b = painn_layer(s0, jnp.einsum("ij,nfj->nfi", R, v0), jnp.dot(r0, R.T), W_s, W_v)
+   v_rot_err = float(jnp.max(jnp.abs(v_b - jnp.einsum("ij,nfj->nfi", R, v_a))))
+   print(f"PaiNN vector feature equivariance error: {v_rot_err:.2e}")
+
+   # Part B: Velocity Verlet MD using autodiff conservative forces
+   def morse_pes(r):
+       diff = r[:, None, :] - r[None, :, :]
+       dist = jnp.sqrt(jnp.sum(diff ** 2, axis=-1) + jnp.eye(3))
+       mask = 1.0 - jnp.eye(3)
+       return 0.5 * jnp.sum((1.5 * (1.0 - jnp.exp(-1.5 * (dist - 1.35))) ** 2) * mask)
+
+   force_fn = lambda r: -jax.grad(morse_pes)(r)
+
+   dt = 0.025
+   mass = 1.0
+   r = r0
+   vel = jnp.array([[0.12, -0.08, 0.02], [-0.07, 0.14, -0.05], [-0.05, -0.06, 0.03]])
+   acc = force_fn(r) / mass
+
+   pot_hist, kin_hist, tot_hist, bond01_hist = [], [], [], []
+   for _ in range(200):
+       pe = float(morse_pes(r))
+       ke = float(0.5 * mass * jnp.sum(vel ** 2))
+       pot_hist.append(pe)
+       kin_hist.append(ke)
+       tot_hist.append(pe + ke)
+       bond01_hist.append(float(jnp.linalg.norm(r[1] - r[0])))
+
+       r_next = r + vel * dt + 0.5 * acc * (dt ** 2)
+       acc_next = force_fn(r_next) / mass
+       vel = vel + 0.5 * (acc + acc_next) * dt
+       r, acc = r_next, acc_next
+
+   drift = float(jnp.max(jnp.abs(jnp.array(tot_hist) - tot_hist[0])))
+   print(f"Total energy drift across 200 Verlet steps: {drift:.2e}")
+
+   steps = jnp.arange(200) * dt
+   fig, axes = plt.subplots(1, 2, figsize=(11.2, 4.0))
+   axes[0].plot(steps, pot_hist, color="#3498db", lw=1.8, label="Potential E")
+   axes[0].plot(steps, kin_hist, color="#e74c3c", lw=1.8, label="Kinetic K")
+   axes[0].plot(steps, tot_hist, color="#27ae60", lw=2.2, label="Total (E + K)")
+   axes[0].set_xlabel("Simulation Time (a.u.)"); axes[0].set_ylabel("Energy")
+   axes[0].set_title(f"Energy Conservation with Autodiff Forces (Drift = {drift:.1e})")
+   axes[0].legend()
+   axes[1].plot(steps, bond01_hist, color="#9b59b6", lw=2.0)
+   axes[1].axhline(1.35, color="#666", ls="--", lw=1.2, label="Equilibrium Bond Length")
+   axes[1].set_xlabel("Simulation Time (a.u.)"); axes[1].set_ylabel("Atom 0-1 Distance (Angstroms)")
+   axes[1].set_title("Anharmonic Molecular Vibration Trajectory")
+   axes[1].legend(); plt.tight_layout(); plt.show()
+   #+end_src
+
+   *Jacobi (Rust)*
+
+   #+begin_src rust
+   use jacobi::io::plot::Figure;
+   use jacobi::prelude::*;
+
+   fn painn_layer(s: &Tensor, v: &Tensor, coords: &Tensor, w_s: &Tensor, w_v: &Tensor) -> (Tensor, Tensor) {
+       let n = coords.shape()[0];
+       let r_ij = coords.unsqueeze(0) - coords.unsqueeze(1);
+       let dist = ((&r_ij * &r_ij).sum_axis(2).unsqueeze(2) + 1e-8).sqrt();
+       let mask = (1.0 - Tensor::eye(n)).unsqueeze(2);
+       let r_hat = (&r_ij / &dist) * &mask;
+       let decay = (-0.6 * &dist).exp() * &mask;
+
+       let phi_s = s.matmul(w_s).silu();
+       let phi_v = s.matmul(w_v).silu();
+       let ds = (&decay * phi_s.unsqueeze(0)).sum_axis(1);
+       let dv = (decay.unsqueeze(3) * phi_v.unsqueeze(0).unsqueeze(3) * r_hat.unsqueeze(2)).sum_axis(1);
+
+       let v_new = v + &dv;
+       let s_new = s + &ds + 0.1 * (&v_new * &v_new).sum_axis(2);
+       (s_new, v_new)
+   }
+
+   fn morse_pes(r: &Tensor) -> Tensor {
+       let diff = r.unsqueeze(1) - r.unsqueeze(0);
+       let eye = Tensor::eye(3);
+       let dist = ((&diff * &diff).sum_axis(2) + &eye).sqrt();
+       let mask = 1.0 - &eye;
+       let term = 1.0 - (-1.5 * (&dist - 1.35)).exp();
+       0.5 * (1.5 * (&term * &term) * &mask).sum()
+   }
+
+   fn main() -> Result<()> {
+       manual_seed(11);
+       let w_s = Tensor::randn(&[6, 6]) * 0.3;
+       let w_v = Tensor::randn(&[6, 6]) * 0.3;
+       let s0 = Tensor::randn(&[3, 6]);
+       let v0 = Tensor::zeros(&[3, 6, 3]);
+       let r0 = Tensor::from_f32(&[0.0, 0.0, 0.0, 1.45, 0.10, 0.0, 0.60, 1.25, 0.15], &[3, 3]);
+
+       // Verify PaiNN vector equivariance under random SO(3) rotation
+       let (q, _) = Tensor::randn(&[3, 3]).qr();
+       let rot = &q * q.det().sign();
+       let (_, v_a) = painn_layer(&s0, &v0, &r0, &w_s, &w_v);
+       let v0_rot = einsum("ij,nfj->nfi", &[&rot, &v0]);
+       let (_, v_b) = painn_layer(&s0, &v0_rot, &r0.matmul(&rot.transpose()), &w_s, &w_v);
+       let v_err = (&v_b - einsum("ij,nfj->nfi", &[&rot, &v_a])).abs().max().item()?;
+       println!("PaiNN vector feature equivariance error: {v_err:.2e}");
+
+       // Velocity Verlet MD using autodiff conservative forces
+       let dt = 0.025;
+       let mut r = r0;
+       let mut vel = Tensor::from_f32(&[0.12, -0.08, 0.02, -0.07, 0.14, -0.05, -0.05, -0.06, 0.03], &[3, 3]);
+       let mut acc = -grad(|c| morse_pes(&c), &r);
+
+       let verlet_step = jit(move |(r, vel, acc): (Tensor, Tensor, Tensor)| {
+           let pe = morse_pes(&r);
+           let ke = 0.5 * (&vel * &vel).sum();
+           let r_next = &r + &vel * dt + &acc * (0.5 * dt * dt);
+           let acc_next = -grad(|c| morse_pes(&c), &r_next);
+           let vel_next = &vel + (&acc + &acc_next) * (0.5 * dt);
+           (r_next, vel_next, acc_next, pe, ke)
+       });
+
+       let (mut pot_hist, mut kin_hist, mut tot_hist) = (Vec::new(), Vec::new(), Vec::new());
+       for _ in 0..200 {
+           let (pe, ke);
+           (r, vel, acc, pe, ke) = verlet_step.call((r, vel, acc))?;
+           let (pe_v, ke_v) = (pe.item()?, ke.item()?);
+           pot_hist.push(pe_v);
+           kin_hist.push(ke_v);
+           tot_hist.push(pe_v + ke_v);
+       }
+
+       let e0 = tot_hist[0];
+       let drift = tot_hist.iter().map(|e| (e - e0).abs()).fold(0.0_f32, f32::max);
+       println!("Total energy drift across 200 Verlet steps: {drift:.2e}");
+
+       let times = Tensor::arange(0.0, 200.0, 1.0) * dt;
+       Figure::new()
+           .title(format!("Energy Conservation with Autodiff Forces (Drift = {drift:.1e})"))
+           .xlabel("Simulation Time (a.u.)")
+           .ylabel("Energy")
+           .plot(&times, &Tensor::from_f32(&pot_hist, &[200]), Some("Potential E"))?
+           .plot(&times, &Tensor::from_f32(&kin_hist, &[200]), Some("Kinetic K"))?
+           .plot(&times, &Tensor::from_f32(&tot_hist, &[200]), Some("Total (E + K)"))?
+           .save_svg("verlet_md.svg")?;
+       Ok(())
+   }
+   #+end_src

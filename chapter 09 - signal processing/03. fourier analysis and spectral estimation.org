@@ -1,0 +1,636 @@
+* Fourier Analysis and Spectral Estimation
+:PROPERTIES:
+:CUSTOM_ID: fourier-analysis-and-spectral-estimation
+:END:
+/When you listen to a symphony orchestra, your ear does not read one messy pressure waveform sample by sample, it effortlessly separates soaring violins from deep cellos by their musical pitch. This section explains why complex exponentials are the natural eigenfunctions of every LTI system, develops the Discrete Fourier Transform and the revolutionary Fast Fourier Transform algorithm, and shows how window functions and Welch averaging recover clean spectra from real finite noisy data./
+
+** Why Complex Exponentials Are Eigenfunctions of LTI Systems
+:PROPERTIES:
+:CUSTOM_ID: why-complex-exponentials-are-eigenfunctions-of-lti-systems
+:END:
+- In Chapter 02, we discovered a gem of linear algebra called *eigenvectors*. Most vectors twist and point in completely new directions when multiplied by a matrix \(\mathbf{A}\), yet a few privileged eigenvectors simply stretch or shrink along their original line (\(\mathbf{A}\mathbf{v} = \lambda \mathbf{v}\)). Rewriting a hard linear problem in its eigenbasis turns coupled tangles into effortless scalar multiplications.
+
+- Signal processing enjoys an even more remarkable miracle! Every single *LTI system* \(\mathcal{H}\), whether it is a concert hall, a low-pass circuit, or a seismic medium, shares the /exact same/ universal family of eigenfunctions, namely the complex exponentials \(x[n] = e^{j\omega n}\). Pass a pure spinning phasor \(e^{j\omega n}\) through any LTI system with impulse response \(h[n]\) and watch the convolution sum simplify in two lines.
+
+\[y[n] = \sum_{k=-\infty}^{\infty} h[k]\,e^{j\omega(n - k)} = \left(\sum_{k=-\infty}^{\infty} h[k]\,e^{-j\omega k}\right) e^{j\omega n} = H(e^{j\omega})\,e^{j\omega n}\]
+
+- Look closely at what just happened! The rotating phasor \(e^{j\omega n}\) emerged from the system at the /exact same frequency/ \(\omega\), merely multiplied by a single complex eigenvalue \(H(e^{j\omega})\) called the *frequency response* of the system. Its magnitude \(|H(e^{j\omega})|\) tells you how much the system boosts or attenuates frequency \(\omega\) (its gain), while its angle \(\angle H(e^{j\omega})\) tells you how far it shifts that tone in phase.
+
+- This single observation explains why Fourier analysis sits at the heart of physics and AI. Break any complicated signal into a weighted recipe of complex exponentials, multiply each frequency component independently by its scalar gain \(H(e^{j\omega})\), and add the pieces back together!
+
+** From Fourier Series to the Discrete Fourier Transform
+:PROPERTIES:
+:CUSTOM_ID: from-fourier-series-to-the-discrete-fourier-transform
+:END:
+- Think of shining white sunlight through a glass prism. What looked like one uniform beam fans out into a luminous rainbow of pure colours, each travelling at its own wavelength. In 1807, Joseph Fourier proposed the acoustic and mathematical twin of that prism, showing that almost any periodic waveform of period \(T\) can be built by summing harmonically related complex exponentials at integer multiples of the fundamental frequency \(\omega_0 = 2\pi / T\), a representation called the *Fourier Series*.
+
+- Letting the period \(T\) stretch toward infinity smoothly merges those discrete harmonic lines into a continuous spectrum, producing the *Continuous-Time Fourier Transform (CTFT)* for aperiodic signals.
+
+\[X(\omega) = \int_{-\infty}^{\infty} x(t)\,e^{-j\omega t}\,dt \qquad \Longleftrightarrow \qquad x(t) = \frac{1}{2\pi}\int_{-\infty}^{\infty} X(\omega)\,e^{j\omega t}\,d\omega\]
+
+- Digital computers, however, hold finite buffers of \(N\) discrete samples \(x[0], x[1], \dots, x[N-1]\). Projecting that length-\(N\) vector onto \(N\) equally spaced harmonic phasors around the unit circle defines the *Discrete Fourier Transform (DFT)* and its exact inverse.
+
+\[X[k] = \sum_{n=0}^{N-1} x[n]\,e^{-j \frac{2\pi}{N} k n}, \qquad x[n] = \frac{1}{N}\sum_{k=0}^{N-1} X[k]\,e^{+j \frac{2\pi}{N} k n}\]
+
+- Each output bin \(X[k]\) measures the inner product between your signal \(x[n]\) and a spinning probe wave completing exactly \(k\) full revolutions across the \(N\) samples (corresponding to physical frequency \(f_k = k f_s / N\)). Writing the entire DFT in matrix form \(\mathbf{X} = \mathbf{F}\mathbf{x}\) reveals a gorgeous connection back to Chapter 02. Up to the scaling factor \(1/\sqrt{N}\), the DFT matrix \(\mathbf{F}\) is *unitary* (\(\mathbf{F}^\dagger \mathbf{F} = N \mathbf{I}\)), meaning its rows are mutually orthogonal complex basis vectors! Taking a DFT is literally rotating your signal into an orthogonal frequency coordinate system without losing a drop of information.
+
+** The Cooley-Tukey Fast Fourier Transform (FFT)
+:PROPERTIES:
+:CUSTOM_ID: the-cooley-tukey-fast-fourier-transform-fft
+:END:
+- Computing the DFT directly from its summation formula requires \(N\) complex multiply-add operations for each of the \(N\) frequency bins, totalling \(O(N^2)\) work. For a modest one-second audio clip at \(N = 65{,}536\) samples, direct evaluation demands more than four billion complex multiplications, turning real-time audio or medical imaging into an agonising crawl.
+
+- In 1965, James Cooley and John Tukey popularised an astonishing divide-and-conquer algorithm (earlier glimpsed by Carl Friedrich Gauss in 1805 while tracking asteroids!) called the *Fast Fourier Transform (FFT)*. Notice that the FFT is /not/ an approximation. It computes the /exact same numbers/ as the DFT while slashing complexity from \(O(N^2)\) down to \(O(N \log_2 N)\).
+
+- The trick is wonderfully simple when \(N\) is a power of two. Split the input sequence \(x[n]\) into two half-length sub-sequences, its even-indexed samples \(x[2m]\) and its odd-indexed samples \(x[2m + 1]\). Writing the twiddle factor \(W_N = e^{-j 2\pi / N}\), the full \(N\)-point DFT breaks cleanly into two \((N/2)\)-point DFTs, \(E[k]\) for the evens and \(O[k]\) for the odds.
+
+\[X[k] = E[k] + W_N^k\,O[k], \qquad X[k + N/2] = E[k] - W_N^k\,O[k] \qquad \left(0 \le k < \frac{N}{2}\right)\]
+
+- Look at the symmetry in that pair of equations! Because \(W_N^{k + N/2} = -W_N^k\), once you compute the single product \(W_N^k\,O[k]\), adding it to \(E[k]\) gives bin \(k\) while subtracting it from \(E[k]\) immediately gives bin \(k + N/2\) for free! When drawn as a signal flowgraph, those criss-crossing paths look like the outstretched wings of a butterfly, earning the iconic name *butterfly operation*.
+
+- Applying that split recursively across \(\log_2 N\) stages reduces work from \(N^2\) to roughly \(\frac{1}{2} N \log_2 N\) complex multiplications. At \(N = 1{,}024\), the FFT runs over a hundred times faster than the naive DFT; at \(N = 65{,}536\), it runs more than four thousand times faster, making live spectrograms, Wi-Fi OFDM modems, MRI scanners, and fast polynomial multiplication possible on tiny low-power chips.
+
+[[../images/fft_butterfly_basis.svg]]
+
+** The Convolution Theorem and Parseval's Energy Law
+:PROPERTIES:
+:CUSTOM_ID: the-convolution-theorem-and-parsevals-energy-law
+:END:
+- Once you hold the FFT in your pocket, two crown-jewel theorems unlock astonishing computational and physical shortcuts. The first is the *Convolution Theorem*, stating that cyclic convolution in the time domain becomes plain element-wise multiplication in the frequency domain!
+
+\[\text{DFT}\{x \circledast h\} = X[k] \cdot H[k]\]
+
+- Want to convolve a ten-second audio track (\(N \approx 440{,}000\) samples) with a lush three-second cathedral impulse response (\(L \approx 132{,}000\) samples)? Direct time-domain convolution requires roughly \(58\) billion multiplications, stalling any laptop CPU. Instead, zero-pad both signals to length \(M \ge N + L - 1\) (preventing circular wrap-around), run two \(O(M \log M)\) FFTs, multiply the two spectra pointwise, and run one inverse FFT. The total work drops from \(58\) billion ops to a few million, finishing in milliseconds!
+
+- The second jewel is *Parseval's theorem*, which expresses conservation of energy across the unitary basis rotation. Total signal energy summed in time equals total spectral energy summed across all frequency bins (scaled by \(1/N\) under standard DFT normalisation).
+
+\[\sum_{n=0}^{N-1} |x[n]|^2 = \frac{1}{N}\sum_{k=0}^{N-1} |X[k]|^2\]
+
+- Nothing is created or destroyed when you pass light through a prism, and nothing is created or destroyed when you rotate a signal into frequency space. Parseval's law also serves as a rock-solid sanity check whenever you write spectral code, because any bug in normalisation or window scaling shows up immediately as an energy mismatch.
+
+** Finite Windows and Spectral Leakage
+:PROPERTIES:
+:CUSTOM_ID: finite-windows-and-spectral-leakage
+:END:
+- Here is a subtle trap that surprises nearly everyone the first time they run an FFT on real sensor data. The DFT quietly assumes that your finite \(N\)-sample snippet repeats forever end to end like a seamless audio loop. If a pure sine wave happens to fit an exact integer number of cycles inside your \(N\) samples, the end connects smoothly to the start and all its energy lands cleanly inside one sharp DFT bin.
+
+- In real life, a signal's frequency almost never lands on an exact integer bin. Cutting a finite chunk out of a longer stream is mathematically identical to multiplying the true infinite signal by a sharp *rectangular window* \(w_{\text{rect}}[n]\) that equals \(1\) inside \([0, N-1]\) and drops like a vertical cliff to \(0\) outside. When the DFT loops that truncated snippet, the mismatched ends create a violent jump discontinuity!
+
+- By the Convolution Theorem, multiplying in time by \(w[n]\) /convolves/ the true frequency spectrum with the window's Fourier transform \(W(f)\). Because a rectangular cliff has a bright, slowly decaying sinc-like spectrum with tall \(-13\,\text{dB}\) sidelobes, energy from a single loud tone spills outward across /every single frequency bin/ in the entire plot. This artefact is called *spectral leakage*, and a tall sidelobe from one strong tone can completely bury a quieter neighbouring signal \(40\,\text{dB}\) below it.
+
+- How do we cure those violent cliff edges? Multiply the data frame by a smooth *window function* \(w[n]\) that gently tapers the signal down to zero at both ends before taking the FFT! Three classic windows span the fundamental trade-off between *frequency resolution* (main-lobe width) and *dynamic range* (sidelobe suppression).
+
+\[w_{\text{Hann}}[n] = 0.5 - 0.5\cos\!\left(\frac{2\pi n}{N - 1}\right)\]
+
+\[w_{\text{Hamming}}[n] = 0.54 - 0.46\cos\!\left(\frac{2\pi n}{N - 1}\right)\]
+
+\[w_{\text{Blackman}}[n] = 0.42 - 0.5\cos\!\left(\frac{2\pi n}{N - 1}\right) + 0.08\cos\!\left(\frac{4\pi n}{N - 1}\right)\]
+
+- You never get something for nothing in Fourier analysis. The *Rectangular* window keeps the narrowest main lobe (\(2\) bins wide, sharpest resolution for separating two equal-strength close tones) at the cost of ugly \(-13\,\text{dB}\) sidelobes. The *Hann* window doubles main-lobe width to \(4\) bins while pushing the highest sidelobe down to \(-31\,\text{dB}\) with steep roll-off, making it the beloved everyday default for audio spectrograms (Chapter 10). The *Hamming* window cancels its nearest sidelobe down to \(-43\,\text{dB}\) (with slower distant decay), while the *Blackman* window widens the main lobe to \(6\) bins in exchange for whisper-quiet \(-58\,\text{dB}\) sidelobes that uncover faint hidden signals right beside booming interferers.
+
+[[../images/windowing_spectral_leakage.svg]]
+
+** Periodograms and Welch Spectral Estimation
+:PROPERTIES:
+:CUSTOM_ID: periodograms-and-welch-spectral-estimation
+:END:
+- Suppose now you want to measure the *Power Spectral Density (PSD)* of a genuinely noisy real-world signal, such as an EEG alpha brainwave around \(10\,\text{Hz}\) (Chapter 12), ocean wave swell, or vibration from a jet turbine bearing. The simplest estimator is the *periodogram*, taking one windowed DFT and squaring its magnitude.
+
+\[\hat{P}[k] = \frac{1}{f_s \, U} \left|\sum_{n=0}^{N-1} w[n]\,x[n]\,e^{-j \frac{2\pi}{N} k n}\right|^2, \qquad U = \sum_{n=0}^{N-1} w[n]^2\]
+
+- Unfortunately, the raw periodogram hides a nasty statistical surprise! Even if you collect ten times more samples (\(N \to 10N\)), the raw periodogram does /not/ grow smoother around a noisy spectrum! Making \(N\) longer merely packs ten times more jagged, spiky frequency bins onto the plot, while the variance of each individual bin refuses to shrink (it stays roughly equal to the squared true PSD, meaning \(100\%\) relative standard error at every frequency).
+
+- In 1967, Peter Welch introduced an elegant cure called *Welch's method* that remains the workhorse of scientific spectral estimation today. Instead of computing one gigantic noisy DFT over the entire recording, chop the signal into \(K\) shorter *overlapping segments* (typically \(50\%\) overlap so samples tapered down at the edge of one Hann window sit right in the tall middle of the next), compute a windowed periodogram on each segment, and average all \(K\) power spectra together.
+
+\[\hat{P}_{\text{Welch}}[k] = \frac{1}{K}\sum_{m=1}^{K} \hat{P}^{(m)}[k]\]
+
+- Averaging \(K\) overlapping segments slices the estimator's variance down by roughly a factor of \(K\), melting wild grass-like noise spikes into a clean, trustworthy curve where subtle spectral bumps shine through unmistakably. The price is a classic *bias-variance trade-off*. Shorter segments lower variance by giving you more chunks to average, yet coarsen your frequency bin spacing \(\Delta f = f_s / L_{\text{seg}}\). Balancing segment length, window shape, and overlap gives engineers surgical control over real-world spectral measurement, and lays the exact foundation for the Short-Time Fourier Transform (STFT) spectrograms we will build next in Section 4 (and apply directly to audio in Chapter 10).
+
+** Take-Home
+:PROPERTIES:
+:CUSTOM_ID: take-home
+:END:
+- *Complex exponentials \(e^{j\omega n}\) are universal eigenfunctions of all LTI systems*, emerging at the exact same frequency scaled by the complex frequency response \(H(e^{j\omega})\).
+- *The DFT is a unitary orthogonal change of basis* projecting \(N\) time samples onto \(N\) harmonic phasors, conserving total energy under Parseval's theorem.
+- *The Cooley-Tukey FFT exploits even-odd butterfly symmetries* to slash DFT complexity from \(O(N^2)\) to \(O(N \log N)\), unlocking fast convolution via the Convolution Theorem.
+- *Abrupt finite truncation causes spectral leakage*, which smooth windows like Hann, Hamming, and Blackman tame by trading a slightly wider main lobe for deep sidelobe suppression.
+- *Welch's method tames the high variance of raw periodograms* by averaging windowed spectra across overlapping segments, trading modest frequency resolution for clean noise-free estimates.
+
+** Coding Tasks (use CoLab or notebook)
+:PROPERTIES:
+:CUSTOM_ID: coding-tasks-use-colab-or-notebook
+:END:
+1. Implement a recursive *Cooley-Tukey radix-2 FFT* from scratch in Python and JAX, confirm exact numerical agreement with both a direct \(O(N^2)\) DFT matrix and =jnp.fft.fft=, and verify *Parseval's theorem* and the *Convolution Theorem* numerically.
+
+   *PyTorch*
+
+   #+begin_src python
+   import math
+   import torch
+   import torch.nn.functional as F
+   import matplotlib.pyplot as plt
+
+   def radix2_fft(x):
+       N = x.shape[0]
+       if N == 1:
+           return x.to(torch.complex64)
+       E = radix2_fft(x[0::2])
+       O = radix2_fft(x[1::2])
+       k = torch.arange(N // 2, dtype=torch.float32)
+       twiddle = torch.exp(-2j * math.pi * k / N)
+       return torch.cat([E + twiddle * O, E - twiddle * O])
+
+   def direct_dft(x):
+       N = x.shape[0]
+       n = torch.arange(N, dtype=torch.float32)
+       F_mat = torch.exp(-2j * math.pi * n[:, None] * n[None, :] / N)
+       return F_mat @ x.to(torch.complex64)
+
+   torch.manual_seed(7)
+   N = 64
+   x = torch.randn(N)
+   h_short = torch.tensor([0.5, 0.3, 0.15, 0.05])
+
+   X_mine = radix2_fft(x)
+   X_direct = direct_dft(x)
+   X_torch = torch.fft.fft(x)
+
+   print(f"Max error vs direct DFT: {(X_mine - X_direct).abs().max().item():.2e}")
+   print(f"Max error vs torch.fft.fft: {(X_mine - X_torch).abs().max().item():.2e}")
+
+   # Parseval energy check
+   time_energy = (x.abs() ** 2).sum().item()
+   freq_energy = ((X_mine.abs() ** 2).sum() / N).item()
+   print(f"Parseval check | Time energy: {time_energy:.4f} | Freq energy: {freq_energy:.4f}")
+
+   # Convolution theorem (zero-padded linear convolution via FFT)
+   L_pad = 128
+   x_pad = torch.cat([x, torch.zeros(L_pad - N)])
+   h_pad = torch.cat([h_short, torch.zeros(L_pad - 4)])
+   y_fft = torch.fft.ifft(radix2_fft(x_pad) * radix2_fft(h_pad)).real[:N + 3]
+   y_time = F.conv1d(x.view(1, 1, -1), torch.flip(h_short, dims=[0]).view(1, 1, -1), padding=3).view(-1)
+   print(f"Convolution theorem max error: {(y_fft - y_time).abs().max().item():.2e}")
+
+   Ns = torch.tensor([16, 64, 256, 1024, 4096, 16384, 65536], dtype=torch.float32)
+   fig, ax = plt.subplots(figsize=(7.5, 4.0))
+   ax.loglog(Ns.numpy(), (Ns ** 2).numpy(), "o-", color="#e74c3c", lw=2, label="Direct DFT: O(N^2)")
+   ax.loglog(Ns.numpy(), (Ns * torch.log2(Ns)).numpy(), "s-", color="#27ae60", lw=2, label="Cooley-Tukey FFT: O(N log2 N)")
+   ax.set_xlabel("Signal Length N (log scale)"); ax.set_ylabel("Operation Count (log scale)")
+   ax.set_title("Why the FFT Changed Modern Science and Engineering")
+   ax.legend(); ax.grid(alpha=0.3, which="both")
+   plt.tight_layout(); plt.show()
+   #+end_src
+
+   *JAX*
+
+   #+begin_src python
+   import jax
+   import jax.numpy as jnp
+   import matplotlib.pyplot as plt
+
+   def radix2_fft(x):
+       N = x.shape[0]
+       if N == 1:
+           return x.astype(jnp.complex64)
+       E = radix2_fft(x[0::2])
+       O = radix2_fft(x[1::2])
+       k = jnp.arange(N // 2, dtype=jnp.float32)
+       twiddle = jnp.exp(-2j * jnp.pi * k / N)
+       return jnp.concatenate([E + twiddle * O, E - twiddle * O])
+
+   def direct_dft(x):
+       N = x.shape[0]
+       n = jnp.arange(N, dtype=jnp.float32)
+       k = n[:, None]
+       F = jnp.exp(-2j * jnp.pi * k * n[None, :] / N)
+       return jnp.dot(F, x)
+
+   key = jax.random.PRNGKey(7)
+   N = 64
+   x = jax.random.normal(key, shape=(N,))
+   h = jnp.concatenate([jnp.array([0.5, 0.3, 0.15, 0.05]), jnp.zeros(N - 4)])
+
+   X_mine = radix2_fft(x)
+   X_direct = direct_dft(x)
+   X_jax = jnp.fft.fft(x)
+
+   print(f"Max error vs direct DFT: {float(jnp.max(jnp.abs(X_mine - X_direct))):.2e}")
+   print(f"Max error vs jnp.fft.fft: {float(jnp.max(jnp.abs(X_mine - X_jax))):.2e}")
+
+   # Parseval energy check
+   time_energy = float(jnp.sum(jnp.abs(x) ** 2))
+   freq_energy = float(jnp.sum(jnp.abs(X_mine) ** 2) / N)
+   print(f"Parseval check | Time energy: {time_energy:.4f} | Freq energy: {freq_energy:.4f}")
+
+   # Convolution theorem (zero-padded linear convolution via FFT)
+   L_pad = 128
+   x_pad = jnp.concatenate([x, jnp.zeros(L_pad - N)])
+   h_pad = jnp.concatenate([h[:4], jnp.zeros(L_pad - 4)])
+   y_fft = jnp.real(jnp.fft.ifft(radix2_fft(x_pad) * radix2_fft(h_pad)))[:N + 3]
+   y_time = jnp.convolve(x, h[:4])
+   print(f"Convolution theorem max error: {float(jnp.max(jnp.abs(y_fft - y_time))):.2e}")
+
+   # Plot O(N^2) vs O(N log2 N) operation counts
+   Ns = jnp.array([16, 64, 256, 1024, 4096, 16384, 65536], dtype=jnp.float32)
+   fig, ax = plt.subplots(figsize=(7.5, 4.0))
+   ax.loglog(Ns, Ns ** 2, "o-", color="#e74c3c", lw=2, label="Direct DFT: O(N^2)")
+   ax.loglog(Ns, Ns * jnp.log2(Ns), "s-", color="#27ae60", lw=2, label="Cooley-Tukey FFT: O(N log2 N)")
+   ax.set_xlabel("Signal Length N (log scale)")
+   ax.set_ylabel("Operation Count (log scale)")
+   ax.set_title("Why the FFT Changed Modern Science and Engineering")
+   ax.legend()
+   ax.grid(alpha=0.3, which="both")
+   plt.tight_layout()
+   plt.show()
+   #+end_src
+
+   *Jacobi (Rust)*
+
+   #+begin_src rust
+   use std::f64::consts::PI;
+
+   use jacobi::prelude::*;
+
+   fn cmul(ar: &Tensor, ai: &Tensor, br: &Tensor, bi: &Tensor) -> (Tensor, Tensor) {
+       (ar * br - ai * bi, ar * bi + ai * br)
+   }
+
+   fn radix2_fft(re: &Tensor, im: &Tensor) -> (Tensor, Tensor) {
+       let n = re.shape()[0];
+       if n == 1 {
+           return (re.clone(), im.clone());
+       }
+       let r_pairs = re.reshape(&[n / 2, 2]);
+       let i_pairs = im.reshape(&[n / 2, 2]);
+       let (er, ei) = radix2_fft(&r_pairs.slice_axis(1, 0, 1).squeeze(1), &i_pairs.slice_axis(1, 0, 1).squeeze(1));
+       let (or, oi) = radix2_fft(&r_pairs.slice_axis(1, 1, 2).squeeze(1), &i_pairs.slice_axis(1, 1, 2).squeeze(1));
+
+       let k = Tensor::arange(0.0, (n / 2) as f64, 1.0);
+       let ang = &k * (-2.0 * PI / n as f64);
+       let (tr, ti) = cmul(&ang.cos(), &ang.sin(), &or, &oi);
+       (
+           Tensor::concat(&[&(&er + &tr), &(&er - &tr)], 0),
+           Tensor::concat(&[&(&ei + &ti), &(&ei - &ti)], 0),
+       )
+   }
+
+   fn direct_dft(x: &Tensor) -> (Tensor, Tensor) {
+       let n = x.shape()[0];
+       let idx = Tensor::arange(0.0, n as f64, 1.0);
+       let ang = idx.unsqueeze(1).matmul(&idx.unsqueeze(0)) * (-2.0 * PI / n as f64);
+       let x_col = x.unsqueeze(1);
+       (ang.cos().matmul(&x_col).squeeze(1), ang.sin().matmul(&x_col).squeeze(1))
+   }
+
+   fn main() -> Result<()> {
+       manual_seed(7);
+       let n = 64usize;
+       let x = Tensor::randn(&[n]);
+       let h_short = Tensor::from_f32(&[0.5, 0.3, 0.15, 0.05], &[4]);
+
+       let (mr, mi) = radix2_fft(&x, &x.zeros_like());
+       let (dr, di) = direct_dft(&x);
+       let (jr, ji) = Tensor::fft(&x, &x.zeros_like());
+
+       let err_direct = ((&mr - &dr).powf(2.0) + (&mi - &di).powf(2.0)).sqrt().max().item()?;
+       let err_fft = ((&mr - &jr).powf(2.0) + (&mi - &ji).powf(2.0)).sqrt().max().item()?;
+       println!("Max error vs direct DFT:   {err_direct:.2e}");
+       println!("Max error vs Tensor::fft:  {err_fft:.2e}");
+
+       let time_energy = (&x * &x).sum().item()?;
+       let freq_energy = ((&mr * &mr + &mi * &mi).sum() / (n as f64)).item()?;
+       println!("Parseval check | Time energy: {time_energy:.4} | Freq energy: {freq_energy:.4}");
+
+       // Convolution theorem via rfft / irfft
+       let l_pad = 128usize;
+       let x_pad = Tensor::concat(&[&x, &Tensor::zeros(&[l_pad - n])], 0);
+       let h_pad = Tensor::concat(&[&h_short, &Tensor::zeros(&[l_pad - 4])], 0);
+       let (xr, xi) = x_pad.rfft();
+       let (hr, hi) = h_pad.rfft();
+       let (yr, yi) = cmul(&xr, &xi, &hr, &hi);
+       let y_fft = Tensor::irfft(&yr, &yi, l_pad).slice_axis(0, 0, n + 3);
+       let y_time = x
+           .reshape(&[n, 1])
+           .conv1d(&h_short.reverse(&[0]).reshape(&[4, 1, 1]), 1, (3, 3))
+           .squeeze(1);
+       println!("Convolution theorem max error: {:.2e}", (&y_fft - &y_time).abs().max().item()?);
+       Ok(())
+   }
+   #+end_src
+
+2. Create a challenging two-tone signal containing a *loud non-integer-bin sinusoid* (\(f_1 = 50.4\,\text{Hz}\), amplitude \(1.0\)) right beside a *faint neighbour* (\(f_2 = 64.0\,\text{Hz}\), amplitude \(0.005\), or \(-46\,\text{dB}\) weaker). Compare Rectangular, Hann, Hamming, and Blackman windows to watch the buried weak tone emerge cleanly once sidelobes drop.
+
+   *PyTorch*
+
+   #+begin_src python
+   import math
+   import torch
+   import matplotlib.pyplot as plt
+
+   fs = 512.0
+   N = 256
+   n = torch.arange(N, dtype=torch.float32)
+   t = n / fs
+
+   x = 1.0 * torch.sin(2.0 * math.pi * 50.4 * t) + 0.005 * torch.sin(2.0 * math.pi * 64.0 * t)
+
+   windows = {
+       "Rectangular": torch.ones(N),
+       "Hann": 0.5 - 0.5 * torch.cos(2.0 * math.pi * n / (N - 1)),
+       "Hamming": 0.54 - 0.46 * torch.cos(2.0 * math.pi * n / (N - 1)),
+       "Blackman": 0.42 - 0.5 * torch.cos(2.0 * math.pi * n / (N - 1)) + 0.08 * torch.cos(4.0 * math.pi * n / (N - 1)),
+   }
+   colours = {"Rectangular": "#e74c3c", "Hann": "#3498db", "Hamming": "#f39c12", "Blackman": "#27ae60"}
+
+   N_fft = 2048
+   freqs = torch.fft.rfftfreq(N_fft, d=1.0 / fs)
+
+   fig, ax = plt.subplots(figsize=(9.5, 4.6))
+   for name, w in windows.items():
+       spec = torch.abs(torch.fft.rfft(x * w, n=N_fft))
+       spec_db = 20.0 * torch.log10(spec / (spec.max() + 1e-12) + 1e-12)
+       ax.plot(freqs.numpy(), spec_db.numpy(), lw=1.8, color=colours[name], label=name)
+       idx_64 = int(torch.argmin((freqs - 64.0).abs()).item())
+       idx_58 = int(torch.argmin((freqs - 58.0).abs()).item())
+       print(f"{name:12s} | Level at 64 Hz target: {spec_db[idx_64].item():6.1f} dB | Leakage floor at 58 Hz: {spec_db[idx_58].item():6.1f} dB")
+
+   ax.axvline(64.0, color="#9b59b6", ls="--", lw=1.3, label="Hidden weak tone (64 Hz, -46 dB)")
+   ax.set_xlim(25, 100); ax.set_ylim(-95, 5)
+   ax.set_xlabel("Frequency (Hz)"); ax.set_ylabel("Normalised Magnitude (dB)")
+   ax.set_title("Window Tapering Uncovers a -46 dB Signal Buried Under Rectangular Leakage")
+   ax.legend(loc="upper right", fontsize=8.5); ax.grid(alpha=0.3)
+   plt.tight_layout(); plt.show()
+   #+end_src
+
+   *JAX*
+
+   #+begin_src python
+   import jax
+   import jax.numpy as jnp
+   import matplotlib.pyplot as plt
+
+   fs = 512.0
+   N = 256
+   n = jnp.arange(N, dtype=jnp.float32)
+   t = n / fs
+
+   # Strong tone off-bin (50.4 Hz) + weak hidden tone (-46 dB at 64 Hz)
+   x = 1.0 * jnp.sin(2.0 * jnp.pi * 50.4 * t) + 0.005 * jnp.sin(2.0 * jnp.pi * 64.0 * t)
+
+   windows = {
+       "Rectangular": jnp.ones(N, dtype=jnp.float32),
+       "Hann": 0.5 - 0.5 * jnp.cos(2.0 * jnp.pi * n / (N - 1)),
+       "Hamming": 0.54 - 0.46 * jnp.cos(2.0 * jnp.pi * n / (N - 1)),
+       "Blackman": 0.42 - 0.5 * jnp.cos(2.0 * jnp.pi * n / (N - 1)) + 0.08 * jnp.cos(4.0 * jnp.pi * n / (N - 1)),
+   }
+   colours = {"Rectangular": "#e74c3c", "Hann": "#3498db", "Hamming": "#f39c12", "Blackman": "#27ae60"}
+
+   # Zero-pad to 2048 points for smooth high-resolution spectral plotting
+   N_fft = 2048
+   freqs = jnp.fft.rfftfreq(N_fft, d=1.0 / fs)
+
+   fig, ax = plt.subplots(figsize=(9.5, 4.6))
+   for name, w in windows.items():
+       xw = x * w
+       spec = jnp.abs(jnp.fft.rfft(xw, n=N_fft))
+       spec_db = 20.0 * jnp.log10(spec / (jnp.max(spec) + 1e-12) + 1e-12)
+       ax.plot(freqs, spec_db, lw=1.8, color=colours[name], label=name)
+       # Report measured level at the weak tone 64 Hz
+       idx_64 = int(jnp.argmin(jnp.abs(freqs - 64.0)))
+       idx_58 = int(jnp.argmin(jnp.abs(freqs - 58.0)))
+       print(f"{name:12s} | Level at 64 Hz target: {float(spec_db[idx_64]):6.1f} dB | Leakage floor at 58 Hz: {float(spec_db[idx_58]):6.1f} dB")
+
+   ax.axvline(64.0, color="#9b59b6", ls="--", lw=1.3, label="Hidden weak tone (64 Hz, -46 dB)")
+   ax.set_xlim(25, 100)
+   ax.set_ylim(-95, 5)
+   ax.set_xlabel("Frequency (Hz)")
+   ax.set_ylabel("Normalised Magnitude (dB)")
+   ax.set_title("Window Tapering Uncovers a -46 dB Signal Buried Under Rectangular Leakage")
+   ax.legend(loc="upper right", fontsize=8.5)
+   ax.grid(alpha=0.3)
+   plt.tight_layout()
+   plt.show()
+   #+end_src
+
+   *Jacobi (Rust)*
+
+   #+begin_src rust
+   use std::f64::consts::PI;
+
+   use jacobi::io::plot::Figure;
+   use jacobi::prelude::*;
+
+   fn main() -> Result<()> {
+       let (fs, n, n_fft) = (512.0_f64, 256usize, 2048usize);
+       let idx = Tensor::arange(0.0, n as f64, 1.0);
+       let t = &idx / fs;
+       let x = (&t * (2.0 * PI * 50.4)).sin() + (&t * (2.0 * PI * 64.0)).sin() * 0.005;
+
+       let phi = &idx * (2.0 * PI / (n - 1) as f64);
+       let windows = [
+           ("Rectangular", Tensor::ones(&[n])),
+           ("Hann", 0.5 - phi.cos() * 0.5),
+           ("Hamming", 0.54 - phi.cos() * 0.46),
+           ("Blackman", 0.42 - phi.cos() * 0.5 + (&phi * 2.0).cos() * 0.08),
+       ];
+
+       let n_bins = n_fft / 2 + 1;
+       let freqs = Tensor::arange(0.0, n_bins as f64, 1.0) * (fs / n_fft as f64);
+       let idx_64 = (&freqs - 64.0).abs().argmin().item_i32()? as isize;
+       let idx_58 = (&freqs - 58.0).abs().argmin().item_i32()? as isize;
+
+       let mut fig = Figure::new()
+           .title("Window Tapering Uncovers a -46 dB Hidden Tone")
+           .xlabel("Frequency (Hz)")
+           .ylabel("Normalised Magnitude (dB)");
+
+       let pad_zeros = Tensor::zeros(&[n_fft - n]);
+       for (name, w) in windows {
+           let xw_pad = Tensor::concat(&[&(&x * &w), &pad_zeros], 0);
+           let (re, im) = xw_pad.rfft();
+           let spec = (&re * &re + &im * &im).sqrt();
+           let spec_db = (&spec / (spec.max() + 1e-12) + 1e-12).log10() * 20.0;
+           println!(
+               "{name:12} | Level at 64 Hz target: {:6.1} dB | Leakage floor at 58 Hz: {:6.1} dB",
+               spec_db.index(idx_64).item()?,
+               spec_db.index(idx_58).item()?
+           );
+           fig = fig.plot(&freqs.slice_axis(0, 100, 400), &spec_db.slice_axis(0, 100, 400), Some(name))?;
+       }
+       fig.save_svg("window_spectral_leakage.svg")?;
+       Ok(())
+   }
+   #+end_src
+
+3. Compare a raw single-frame *periodogram* against *Welch's averaged overlapping periodogram* on a long noisy sensor recording containing two subtle oscillations (\(10\,\text{Hz}\) EEG-like alpha rhythm and \(27\,\text{Hz}\) narrow tone), and measure the noise-floor variance drop quantitatively.
+
+   *PyTorch*
+
+   #+begin_src python
+   import math
+   import torch
+   import matplotlib.pyplot as plt
+
+   torch.manual_seed(123)
+   fs = 256.0
+   N_total = 4096
+   t = torch.arange(N_total, dtype=torch.float32) / fs
+
+   x = (
+       0.35 * torch.sin(2.0 * math.pi * 10.0 * t)
+       + 0.28 * torch.sin(2.0 * math.pi * 27.0 * t)
+       + 1.6 * torch.randn(N_total)
+   )
+
+   # 1. Raw full-length Hann periodogram
+   w_all = 0.5 - 0.5 * torch.cos(2.0 * math.pi * torch.arange(N_total) / (N_total - 1))
+   U_all = (w_all ** 2).sum()
+   psd_raw = (torch.abs(torch.fft.rfft(x * w_all)) ** 2) / (fs * U_all)
+   freqs_raw = torch.fft.rfftfreq(N_total, d=1.0 / fs)
+
+   # 2. Welch's method (segment length 256, 50% overlap)
+   seg_len, hop = 256, 128
+   w_seg = 0.5 - 0.5 * torch.cos(2.0 * math.pi * torch.arange(seg_len) / (seg_len - 1))
+   U_seg = (w_seg ** 2).sum()
+
+   frames = x.unfold(0, seg_len, hop) * w_seg
+   psd_welch = ((torch.abs(torch.fft.rfft(frames, dim=-1)) ** 2) / (fs * U_seg)).mean(dim=0)
+   freqs_welch = torch.fft.rfftfreq(seg_len, d=1.0 / fs)
+
+   raw_noise = psd_raw[(freqs_raw >= 60.0) & (freqs_raw <= 110.0)]
+   welch_noise = psd_welch[(freqs_welch >= 60.0) & (freqs_welch <= 110.0)]
+   var_reduction = (raw_noise.var(unbiased=False) / welch_noise.var(unbiased=False)).item()
+
+   print(f"Welch segments averaged: {frames.shape[0]}")
+   print(f"Noise-band PSD std | Raw periodogram: {raw_noise.std(unbiased=False).item():.4f} | Welch: {welch_noise.std(unbiased=False).item():.4f}")
+   print(f"Variance reduction factor achieved by Welch: {var_reduction:.1f}x")
+
+   fig, ax = plt.subplots(figsize=(9.5, 4.4))
+   ax.plot(freqs_raw.numpy(), (10.0 * torch.log10(psd_raw + 1e-12)).numpy(), color="#e74c3c", alpha=0.45, lw=1.0, label="Raw Periodogram (High Variance)")
+   ax.plot(freqs_welch.numpy(), (10.0 * torch.log10(psd_welch + 1e-12)).numpy(), color="#27ae60", lw=2.3, label=f"Welch PSD ({frames.shape[0]} Overlapping Segments)")
+   ax.axvline(10.0, color="#3498db", ls="--", lw=1.2, label="True peaks (10 Hz and 27 Hz)")
+   ax.axvline(27.0, color="#3498db", ls="--", lw=1.2)
+   ax.set_xlim(0, 80); ax.set_xlabel("Frequency (Hz)"); ax.set_ylabel("Power Spectral Density (dB / Hz)")
+   ax.set_title("Welch Averaging Calms Periodogram Noise to Reveal Faint Spectral Peaks")
+   ax.legend(loc="upper right", fontsize=8.5); ax.grid(alpha=0.3)
+   plt.tight_layout(); plt.show()
+   #+end_src
+
+   *JAX*
+
+   #+begin_src python
+   import jax
+   import jax.numpy as jnp
+   import matplotlib.pyplot as plt
+
+   key = jax.random.PRNGKey(123)
+   fs = 256.0
+   N_total = 4096  # 16 seconds at 256 Hz
+   t = jnp.arange(N_total, dtype=jnp.float32) / fs
+
+   # Two faint oscillations buried in strong white Gaussian noise
+   x = (0.35 * jnp.sin(2.0 * jnp.pi * 10.0 * t)
+        + 0.28 * jnp.sin(2.0 * jnp.pi * 27.0 * t)
+        + 1.6 * jax.random.normal(key, shape=(N_total,)))
+
+   # 1. Raw full-length Hann periodogram
+   n_all = jnp.arange(N_total, dtype=jnp.float32)
+   w_all = 0.5 - 0.5 * jnp.cos(2.0 * jnp.pi * n_all / (N_total - 1))
+   U_all = jnp.sum(w_all ** 2)
+   X_all = jnp.fft.rfft(x * w_all)
+   psd_raw = (jnp.abs(X_all) ** 2) / (fs * U_all)
+   freqs_raw = jnp.fft.rfftfreq(N_total, d=1.0 / fs)
+
+   # 2. Welch's method (segment length 256, 50% overlap -> 31 segments!)
+   seg_len = 256
+   hop = 128
+   n_seg = jnp.arange(seg_len, dtype=jnp.float32)
+   w_seg = 0.5 - 0.5 * jnp.cos(2.0 * jnp.pi * n_seg / (seg_len - 1))
+   U_seg = jnp.sum(w_seg ** 2)
+
+   seg_psds = []
+   for start in range(0, N_total - seg_len + 1, hop):
+       chunk = x[start:start + seg_len] * w_seg
+       X_chunk = jnp.fft.rfft(chunk)
+       seg_psds.append((jnp.abs(X_chunk) ** 2) / (fs * U_seg))
+   psd_welch = jnp.mean(jnp.stack(seg_psds, axis=0), axis=0)
+   freqs_welch = jnp.fft.rfftfreq(seg_len, d=1.0 / fs)
+
+   # Measure variance in pure noise band (60 Hz to 110 Hz)
+   raw_noise_band = psd_raw[(freqs_raw >= 60.0) & (freqs_raw <= 110.0)]
+   welch_noise_band = psd_welch[(freqs_welch >= 60.0) & (freqs_welch <= 110.0)]
+   var_reduction = float(jnp.var(raw_noise_band) / jnp.var(welch_noise_band))
+
+   print(f"Welch segments averaged: {len(seg_psds)}")
+   print(f"Noise-band PSD std | Raw periodogram: {float(jnp.std(raw_noise_band)):.4f} | Welch: {float(jnp.std(welch_noise_band)):.4f}")
+   print(f"Variance reduction factor achieved by Welch: {var_reduction:.1f}x")
+
+   fig, ax = plt.subplots(figsize=(9.5, 4.4))
+   ax.plot(freqs_raw, 10.0 * jnp.log10(psd_raw + 1e-12), color="#e74c3c", alpha=0.45, lw=1.0, label="Raw Periodogram (High Variance)")
+   ax.plot(freqs_welch, 10.0 * jnp.log10(psd_welch + 1e-12), color="#27ae60", lw=2.3, label=f"Welch PSD ({len(seg_psds)} Overlapping Segments)")
+   ax.axvline(10.0, color="#3498db", ls="--", lw=1.2, label="True peaks (10 Hz and 27 Hz)")
+   ax.axvline(27.0, color="#3498db", ls="--", lw=1.2)
+   ax.set_xlim(0, 80)
+   ax.set_xlabel("Frequency (Hz)")
+   ax.set_ylabel("Power Spectral Density (dB / Hz)")
+   ax.set_title("Welch Averaging Calms Periodogram Noise to Reveal Faint Spectral Peaks")
+   ax.legend(loc="upper right", fontsize=8.5)
+   ax.grid(alpha=0.3)
+   plt.tight_layout()
+   plt.show()
+   #+end_src
+
+   *Jacobi (Rust)*
+
+   #+begin_src rust
+   use std::f64::consts::PI;
+
+   use jacobi::io::plot::Figure;
+   use jacobi::prelude::*;
+
+   fn main() -> Result<()> {
+       manual_seed(123);
+       let (fs, n_total) = (256.0_f64, 4096usize);
+       let t = Tensor::arange(0.0, n_total as f64, 1.0) / fs;
+
+       let x = (&t * (2.0 * PI * 10.0)).sin() * 0.35
+           + (&t * (2.0 * PI * 27.0)).sin() * 0.28
+           + Tensor::randn(&[n_total]) * 1.6;
+
+       // 1. Raw full-length Hann periodogram
+       let w_all = nn::hann_window(n_total);
+       let u_all = (&w_all * &w_all).sum();
+       let (xr, xi) = (&x * &w_all).rfft();
+       let psd_raw = (&xr * &xr + &xi * &xi) / (&u_all * fs);
+
+       // 2. Welch's method via on-device STFT power (segment length 256, 50% overlap -> 31 segments)
+       let (seg_len, hop) = (256usize, 128usize);
+       let u_seg = nn::hann_window(seg_len).powf(2.0).sum();
+       let stft_pow = nn::stft_power(&x.unsqueeze(0), seg_len, hop).squeeze(0);
+       let n_segs = stft_pow.shape()[0];
+       let psd_welch = (stft_pow / (&u_seg * fs)).mean_axis(0);
+
+       // Noise band 60 Hz..110 Hz (raw bins 960..1760, Welch bins 60..110)
+       let raw_noise = psd_raw.slice_axis(0, 960, 1761);
+       let welch_noise = psd_welch.slice_axis(0, 60, 111);
+       let var_reduction = (raw_noise.var() / welch_noise.var()).item()?;
+
+       println!("Welch segments averaged: {n_segs}");
+       println!(
+           "Noise-band PSD std | Raw periodogram: {:.4} | Welch: {:.4}",
+           raw_noise.std().item()?,
+           welch_noise.std().item()?
+       );
+       println!("Variance reduction factor achieved by Welch: {var_reduction:.1}x");
+
+       let freqs_w = Tensor::arange(0.0, (seg_len / 2 + 1) as f64, 1.0) * (fs / seg_len as f64);
+       let welch_db = (&psd_welch + 1e-12).log10() * 10.0;
+       Figure::new()
+           .title("Welch Power Spectral Density")
+           .xlabel("Frequency (Hz)")
+           .ylabel("PSD (dB / Hz)")
+           .plot(&freqs_w.slice_axis(0, 0, 81), &welch_db.slice_axis(0, 0, 81), Some("Welch PSD"))?
+           .save_svg("welch_psd.svg")?;
+       Ok(())
+   }
+   #+end_src

@@ -1,0 +1,542 @@
+* Graph Attention Networks
+:PROPERTIES:
+:CUSTOM_ID: graph-attention-networks
+:END:
+/Graph attention networks replace uniform neighbour aggregation with learned, data-dependent weighting. This file covers GAT, multi-head graph attention, GATv2, Graph Transformers, positional and structural encodings, GraphRAG, and scalability./
+
+- In the GCN (file 3), each node aggregates its neighbours' features using fixed weights determined by the graph structure (the normalised adjacency). A node with three neighbours gives each neighbour roughly equal weight (\(\approx 1/3\)). But not all neighbours are equally important: a message from a close collaborator should matter more than one from a distant acquaintance.
+
+- *Graph Attention Networks* solve this by learning *which neighbours to attend to*, using the same attention mechanism that powers transformers (chapter 7). Instead of fixed, structure-based weights, each node computes dynamic, content-based attention scores over its neighbours.
+
+** GAT: Graph Attention Network
+:PROPERTIES:
+:CUSTOM_ID: gat-graph-attention-network
+:END:
+- *GAT* (Veličković et al., 2018) computes attention coefficients between each node and its neighbours. For node \(i\) and neighbour \(j\):
+
+\[e_{ij} = \text{LeakyReLU}\left(\mathbf{a}^T \left[W\mathbf{h}_i \| W\mathbf{h}_j\right]\right)\]
+
+- where \(W \in \mathbb{R}^{d' \times d}\) is a shared linear transformation, \(\|\) denotes concatenation, and \(\mathbf{a} \in \mathbb{R}^{2d'}\) is a learnable attention vector. The score \(e_{ij}\) measures how important node \(j\)'s features are to node \(i\).
+
+- The raw scores are normalised across all neighbours using softmax:
+
+\[\alpha_{ij} = \text{softmax}_j(e_{ij}) = \frac{\exp(e_{ij})}{\sum_{k \in \mathcal{N}(i)} \exp(e_{ik})}\]
+
+- This ensures attention weights sum to 1 across each node's neighbourhood, just like transformer attention (chapter 7). The node's updated features are:
+
+\[\mathbf{h}_i' = \sigma\left(\sum_{j \in \mathcal{N}(i)} \alpha_{ij} W\mathbf{h}_j\right)\]
+
+[[../images/gat_attention_weights.svg]]
+
+- The crucial difference from GCN: the weights \(\alpha_{ij}\) are *learned from the data*, not fixed by the graph structure. A node can learn to focus on the most informative neighbours while ignoring noisy or irrelevant ones.
+
+- Note that attention is computed only over edges (node \(i\) attends only to its neighbours \(\mathcal{N}(i)\)), not over all node pairs. This keeps computation proportional to the number of edges, not the square of the number of nodes.
+
+** Multi-Head Graph Attention
+:PROPERTIES:
+:CUSTOM_ID: multi-head-graph-attention
+:END:
+- Just as in transformers (chapter 7), *multi-head attention* runs \(K\) independent attention mechanisms in parallel, each with its own parameters \(W^k\) and \(\mathbf{a}^k\). The results are concatenated (in intermediate layers) or averaged (in the final layer):
+
+\[\mathbf{h}_i' = \Big\|_{k=1}^{K} \sigma\left(\sum_{j \in \mathcal{N}(i)} \alpha_{ij}^k W^k \mathbf{h}_j\right)\]
+
+- Each head can attend to different aspects of the neighbourhood: one head might focus on structural features, another on semantic similarity. This is the same motivation as multi-head attention in transformers: different heads capture different types of relationships.
+
+- With \(K\) heads and output dimension \(d'\) per head, the concatenated output has dimension \(K \times d'\). The final layer typically averages instead of concatenating to produce a fixed-size output.
+
+** GATv2: Fixing Static Attention
+:PROPERTIES:
+:CUSTOM_ID: gatv2-fixing-static-attention
+:END:
+- The original GAT has a subtle limitation: its attention function is *static* (also called ranking-based). The attention score depends on the concatenation \([W\mathbf{h}_i \| W\mathbf{h}_j]\), but because the attention vector \(\mathbf{a}\) is applied after concatenation, it can be decomposed into two independent components: \(\mathbf{a}^T [W\mathbf{h}_i \| W\mathbf{h}_j] = \mathbf{a}_1^T W\mathbf{h}_i + \mathbf{a}_2^T W\mathbf{h}_j\).
+
+- This means the ranking of neighbours for a given node \(i\) is determined entirely by the neighbours' features \(\mathbf{h}_j\) (the term \(\mathbf{a}_1^T W\mathbf{h}_i\) is constant across all neighbours of \(i\)). The attention ranking does not truly depend on the query node's features. Node \(i\) and node \(k\) will rank the same set of neighbours identically, which limits expressiveness.
+
+- *GATv2* (Brody et al., 2022) fixes this by applying the nonlinearity before the attention vector:
+
+\[e_{ij} = \mathbf{a}^T \text{LeakyReLU}\left(W \left[\mathbf{h}_i \| \mathbf{h}_j\right]\right)\]
+
+- Moving LeakyReLU inside the computation means the attention score is a nonlinear function of the joint features, not decomposable into independent terms. This makes attention *dynamic*: the ranking of neighbours now depends on the specific query node. GATv2 is strictly more expressive than GAT with no additional computational cost.
+
+** Graph Transformers
+:PROPERTIES:
+:CUSTOM_ID: graph-transformers
+:END:
+- Standard message-passing GNNs are limited by the graph topology: a node can only attend to its direct neighbours. After \(k\) layers, information from \(k\)-hop neighbours has been mixed through multiple aggregation steps, losing fidelity. This local bottleneck (combined with over-smoothing, file 3) limits the ability to capture long-range dependencies.
+
+- *Graph Transformers* break this bottleneck by applying *global self-attention* to all node pairs, regardless of whether they share an edge. Every node can attend to every other node in a single layer, just like in a standard transformer (chapter 7).
+
+- The basic idea: treat all nodes as tokens and apply transformer self-attention:
+
+\[\text{Attention}(Q, K, V) = \text{softmax}\left(\frac{QK^T}{\sqrt{d_k}}\right)V\]
+
+- where \(Q = XW_Q\), \(K = XW_K\), \(V = XW_V\) are the query, key, and value projections of the node features \(X\) (exactly as in chapter 7). This is a GNN on a fully connected graph (complete graph \(K_n\), file 2).
+
+- The problem: a fully connected graph ignores the actual graph structure. The edge information (who is actually connected to whom) is lost. Two approaches restore this:
+
+- *Graphormer* (Ying et al., 2021) injects graph structure into the transformer via *bias terms* in the attention scores:
+
+\[A_{ij} = \frac{(\mathbf{h}_i W_Q)(W_K^T \mathbf{h}_j^T)}{\sqrt{d_k}} + b_{\text{spatial}}(i, j) + b_{\text{edge}}(i, j)\]
+
+- The spatial bias \(b_{\text{spatial}}\) encodes the shortest-path distance between nodes \(i\) and \(j\). The edge bias \(b_{\text{edge}}\) encodes edge features along the shortest path. Additionally, Graphormer uses a *centrality encoding* that adds the node's degree to its input embedding, giving the model information about each node's structural role.
+
+- *GPS* (General, Powerful, Scalable Graph Transformer, Rampášek et al., 2022) combines local message passing with global attention in each layer:
+
+\[\mathbf{h}_i' = \text{MLP}\left(\mathbf{h}_i^{\text{MPNN}} + \mathbf{h}_i^{\text{Attention}}\right)\]
+
+- Each layer applies both a standard GNN (for local structure) and a transformer (for global context), then combines the results. This gets the best of both worlds: local structure from message passing and long-range dependencies from attention.
+
+** Positional and Structural Encodings
+:PROPERTIES:
+:CUSTOM_ID: positional-and-structural-encodings
+:END:
+- Transformers on sequences use positional encodings (chapter 7) to inject order information. Graphs have no canonical ordering, so graph-specific encodings are needed.
+
+- *Laplacian eigenvector encodings (LapPE)* use the eigenvectors of the graph Laplacian (file 2) as positional features. The \(k\) smallest non-trivial eigenvectors provide a spectral embedding of the graph where nearby nodes receive similar coordinates, and these features are concatenated to each node's input representation.
+
+- Laplacian eigenvectors come with a subtle mathematical ambiguity because flipping the sign of any eigenvector (\(\mathbf{v}\) and \(-\mathbf{v}\)) still yields a valid eigenvector, and when an eigenvalue has multiplicity greater than one, any orthogonal rotation of its eigenspace is equally valid. Early models patched this with random sign flips during training, which is slow and approximate. *SignNet* (Lim et al., 2023) solves sign ambiguity cleanly by passing both \(\mathbf{v}_i\) and \(-\mathbf{v}_i\) through a shared neural network \(\phi\) and summing the outputs as \(\phi(\mathbf{v}_i) + \phi(-\mathbf{v}_i)\), guaranteeing exact sign invariance by construction. *BasisNet* extends the same principle to higher-dimensional eigenspaces by operating on the orthogonal projection matrix \(V_j V_j^T\) of each repeated eigenvalue, making the encoding invariant to arbitrary basis rotations as well.
+
+- *Random Walk Structural Encodings (RWSE)* (Dwivedi et al., 2022) take a purely local, sign-free approach that requires no eigendecomposition. For each node \(i\), RWSE computes the probability that a random walk starting at node \(i\) lands back on node \(i\) after \(1, 2, \ldots, K\) steps, collected into the feature vector \(\left[(A_{\text{rw}})_{ii}, (A_{\text{rw}}^2)_{ii}, \ldots, (A_{\text{rw}}^K)_{ii}\right]\) where \(A_{\text{rw}} = D^{-1}A\) is the random walk transition matrix. Nodes inside dense triangles or molecular rings show high short-step return probabilities, whereas nodes on chains or tree leaves show low ones. Because RWSE captures local cycle structure and complements global spectral features, frameworks such as *GraphGPS* commonly pair RWSE or SignNet-encoded LapPE with hybrid message-passing and attention layers.
+
+- *Degree encodings* simply add the node degree as a feature. This is surprisingly effective because degree is a strong structural signal distinguishing leaf nodes (degree 1), bridge nodes, and hub nodes.
+
+- Together, these positional and structural encodings supply the topological awareness that vanilla transformers lack, enabling Graph Transformers to outperform standard message-passing GNNs on tasks demanding both local structural precision and long-range reasoning.
+
+** Scalability
+:PROPERTIES:
+:CUSTOM_ID: scalability
+:END:
+- The fundamental scalability challenge for GNNs is that graphs can have millions of nodes and billions of edges. Training a GNN on the full graph requires storing all node features and the entire adjacency matrix in memory, which is often infeasible.
+
+- *Mini-batch training* for GNNs is more complex than for images or sequences because nodes are interconnected. Naively sampling a batch of nodes requires their neighbours (layer 1), their neighbours' neighbours (layer 2), and so on. This *neighbourhood explosion* means a batch of 1000 target nodes might require millions of nodes in the computation graph.
+
+- *Neighbourhood sampling* (GraphSAGE-style, file 3) limits the explosion by sampling a fixed number of neighbours per node per layer. With 2 layers and 15 samples per layer, each target node's subgraph has at most \(15^2 = 225\) nodes, regardless of the full graph size.
+
+- *Cluster-GCN* (Chiang et al., 2019) partitions the graph into clusters using a graph clustering algorithm (e.g., METIS), then trains on one cluster at a time. Within-cluster edges are dense (most neighbours are in the same cluster), so the subgraph captures the relevant structure. Cross-cluster edges are handled by occasionally including edges between clusters.
+
+- *Graph Transformer scalability* is harder because global attention is \(O(n^2)\). For graphs with millions of nodes, full attention is infeasible. Solutions include:
+
+  - Sparse attention patterns (attend only to \(k\)-nearest nodes in the graph)
+  - Linear attention approximations
+  - Combining local message passing (cheap, \(O(|E|)\)) with global attention on a coarsened graph (fewer nodes)
+
+** Temporal and Dynamic Graphs
+:PROPERTIES:
+:CUSTOM_ID: temporal-and-dynamic-graphs
+:END:
+- The graphs we have studied so far are *static*: the nodes, edges, and features are fixed. But many real-world graphs *evolve over time*: new users join social networks, financial transactions create edges, traffic patterns shift throughout the day, and molecular interactions fluctuate.
+
+- A *temporal graph* augments each edge with a timestamp: \((i, j, t)\) means node \(i\) interacted with node \(j\) at time \(t\). The challenge is to learn representations that capture both the graph structure and the temporal dynamics.
+
+- There are two paradigms:
+
+- *Discrete-time dynamic graphs (DTDG)*: the graph is represented as a sequence of snapshots \(G_1, G_2, \ldots, G_T\), one per timestep. A GNN processes each snapshot, and an RNN or temporal attention mechanism captures the evolution across snapshots. This is simple but loses fine-grained timing information (events between snapshots are lost) and requires choosing a snapshot frequency.
+
+- *Continuous-time dynamic graphs (CTDG)*: events are modelled as a stream of timestamped interactions. Each event \((i, j, t)\) updates the representations of nodes \(i\) and \(j\) at the exact time it occurs. This preserves all temporal information.
+
+- *Temporal Graph Network (TGN)* (Rossi et al., 2020) is the leading CTDG architecture. Each node maintains a *memory state* \(\mathbf{s}_i(t)\) that is updated whenever the node participates in an interaction:
+
+\[\mathbf{s}_i(t^+) = \text{GRU}\left(\mathbf{s}_i(t^-), \; \mathbf{m}_i(t)\right)\]
+
+- where \(\mathbf{m}_i(t)\) is a message computed from the interaction (combining the features of both nodes, the edge features, and the time encoding). The GRU (chapter 6) selectively retains and forgets past information, allowing the memory to capture long-term patterns while adapting to recent events.
+
+- *Time encoding* represents the elapsed time since the last interaction as a feature vector, analogous to positional encoding in transformers (chapter 7). A common approach uses learnable Fourier features:
+
+\[\Phi(t) = \left[\cos(\omega_1 t), \sin(\omega_1 t), \ldots, \cos(\omega_d t), \sin(\omega_d t)\right]\]
+
+- This gives the model a rich representation of temporal gaps: "this user was last active 5 minutes ago" vs "3 months ago" are embedded differently.
+
+- *Temporal Graph Attention (TGAT)* applies self-attention over a node's temporal neighbourhood: the set of recent interactions, each weighted by both feature relevance (like GAT) and temporal recency. Interactions from the distant past are naturally down-weighted.
+
+- Applications include fraud detection (anomalous transaction patterns in financial graphs), traffic forecasting (predicting congestion from historical flow patterns), social network dynamics (predicting viral content spread), and drug interaction prediction over time.
+
+** GraphRAG and Knowledge Graphs for LLMs
+:PROPERTIES:
+:CUSTOM_ID: graphrag-and-knowledge-graphs-for-llms
+:END:
+- Graphs also play a growing role in how large language models reason over massive private document collections. Standard Retrieval-Augmented Generation (RAG) embeds text chunks as dense vectors and fetches the top-\(k\) nearest chunks for a query. That works well for localised lookup, yet it falters on multi-hop questions (linking facts scattered across separate documents) and global sensemaking questions (such as asking for the dominant themes across thousands of reports).
+
+- *GraphRAG* (Edge et al., Microsoft Research, 2024) bridges this gap by extracting an explicit *entity-relation knowledge graph* from the source corpus before any query arrives. An LLM reads each document chunk to identify entities (people, organisations, drugs, concepts) and typed edges describing how they interact, merging duplicate references across documents into one unified graph.
+
+- Once the knowledge graph is built, a hierarchical community detection algorithm (typically the *Leiden* algorithm) partitions the nodes into nested clusters of tightly connected entities. The LLM then generates concise natural-language summaries for every community at each level of the hierarchy, creating a multi-resolution map of the entire corpus.
+
+- At query time, GraphRAG supports two complementary retrieval paths. *Local search* anchors on entities mentioned in the prompt and traverses their multi-hop graph neighbourhood, gathering connected claims and source passages that flat vector similarity would miss. *Global search* maps the question across community summaries in parallel and reduces those partial answers into a coherent corpus-wide synthesis. Combining structured graph traversal with dense approximate nearest-neighbour search (chapter 17) turns flat text stores into navigable relational memory for modern AI systems.
+
+** Coding Tasks (use CoLab or notebook)
+:PROPERTIES:
+:CUSTOM_ID: coding-tasks-use-colab-or-notebook
+:END:
+1. Implement a single GAT attention head from scratch. Compute attention weights between a node and its neighbours and verify they sum to 1.
+
+   *PyTorch*
+
+   #+begin_src python
+   import torch
+   import torch.nn.functional as F
+
+   torch.manual_seed(0)
+   n_nodes, d_in, d_out = 5, 4, 3
+
+   # Random node features
+   H = torch.randn(n_nodes, d_in)
+
+   # Learnable parameters
+   W = torch.randn(d_in, d_out) * 0.5
+   a = torch.randn(2 * d_out) * 0.5
+
+   # Adjacency (node 0 connects to 1, 2, 3)
+   neighbours_of_0 = [1, 2, 3]
+
+   # Transform features
+   Wh = H @ W  # (n_nodes, d_out)
+
+   # Compute attention scores for node 0
+   h_i = Wh[0]
+   scores = torch.stack([
+       F.leaky_relu(torch.dot(a, torch.cat([h_i, Wh[j]])), negative_slope=0.2)
+       for j in neighbours_of_0
+   ])
+   alpha = F.softmax(scores, dim=0)
+
+   print(f"Raw scores: {scores}")
+   print(f"Attention weights: {alpha}")
+   print(f"Sum of weights: {alpha.sum().item():.4f}")
+
+   # Weighted aggregation
+   h_new = alpha @ Wh[neighbours_of_0]
+   print(f"Updated node 0 features: {h_new}")
+   #+end_src
+
+   *JAX*
+
+   #+begin_src python
+   import jax
+   import jax.numpy as jnp
+
+   rng = jax.random.PRNGKey(0)
+   k1, k2, k3 = jax.random.split(rng, 3)
+
+   n_nodes, d_in, d_out = 5, 4, 3
+
+   # Random node features
+   H = jax.random.normal(k1, (n_nodes, d_in))
+
+   # Learnable parameters
+   W = jax.random.normal(k2, (d_in, d_out)) * 0.5
+   a = jax.random.normal(k3, (2 * d_out,)) * 0.5
+
+   # Adjacency (node 0 connects to 1, 2, 3)
+   neighbours_of_0 = [1, 2, 3]
+
+   # Transform features
+   Wh = H @ W  # (n_nodes, d_out)
+
+   # Compute attention scores for node 0
+   h_i = Wh[0]
+   scores = []
+   for j in neighbours_of_0:
+       h_j = Wh[j]
+       e_ij = jnp.dot(a, jnp.concatenate([h_i, h_j]))
+       e_ij = jax.nn.leaky_relu(e_ij, negative_slope=0.2)
+       scores.append(float(e_ij))
+
+   scores = jnp.array(scores)
+   alpha = jax.nn.softmax(scores)
+
+   print(f"Raw scores: {scores}")
+   print(f"Attention weights: {alpha}")
+   print(f"Sum of weights: {alpha.sum():.4f}")
+
+   # Weighted aggregation
+   h_new = sum(alpha[k] * Wh[neighbours_of_0[k]] for k in range(len(neighbours_of_0)))
+   print(f"Updated node 0 features: {h_new}")
+   #+end_src
+
+   *Jacobi (Rust)*
+
+   #+begin_src rust
+   use jacobi::prelude::*;
+
+   fn main() -> Result<()> {
+       manual_seed(0);
+       let (n_nodes, d_in, d_out) = (5, 4, 3);
+
+       let h = Tensor::randn(&[n_nodes, d_in]);
+       let w = Tensor::randn(&[d_in, d_out]) * 0.5;
+       let a = Tensor::randn(&[2 * d_out]) * 0.5;
+
+       let wh = h.matmul(&w); // [n_nodes, d_out]
+       let h_i = wh.index(0);
+       let neighbours = [1isize, 2, 3];
+
+       let score_list: Vec<Tensor> = neighbours
+           .iter()
+           .map(|&j| {
+               let pair = Tensor::concat(&[&h_i, &wh.index(j)], 0);
+               a.dot(&pair).leaky_relu(0.2)
+           })
+           .collect();
+       let score_refs: Vec<&Tensor> = score_list.iter().collect();
+       let scores = Tensor::stack(&score_refs, 0);
+       let alpha = scores.softmax();
+
+       println!("Raw scores: {:?}", scores.to_vec_f32()?);
+       println!("Attention weights: {:?}", alpha.to_vec_f32()?);
+       println!("Sum of weights: {:.4}", alpha.sum().item()?);
+
+       let nbr_ids = Tensor::from_i32(&[1, 2, 3], &[3]);
+       let h_new = alpha.unsqueeze(0).matmul(&wh.take(&nbr_ids)).squeeze(0);
+       println!("Updated node 0 features: {:?}", h_new.to_vec_f32()?);
+       Ok(())
+   }
+   #+end_src
+
+2. Compare GCN (fixed weights) vs GAT (learned weights) aggregation. Show that GAT can assign different weights to neighbours while GCN treats them uniformly.
+
+   *PyTorch*
+
+   #+begin_src python
+   import torch
+
+   # 4 nodes: node 0 connects to 1, 2, 3
+   A = torch.tensor([[0, 1, 1, 1],
+                     [1, 0, 0, 0],
+                     [1, 0, 0, 0],
+                     [1, 0, 0, 0]], dtype=torch.float32)
+
+   # Features: node 1 is very relevant, node 2 is noise, node 3 is moderate
+   H = torch.tensor([[0.0, 0.0],   # node 0
+                     [1.0, 0.0],   # node 1 (signal)
+                     [0.0, 0.0],   # node 2 (noise)
+                     [0.5, 0.0]])  # node 3 (moderate)
+
+   # GCN: normalised adjacency weights
+   A_hat = A + torch.eye(4)
+   D_inv = torch.diag(1.0 / A_hat.sum(dim=1))
+   gcn_weights = (D_inv @ A_hat)[0]  # weights for node 0
+   print(f"GCN weights for node 0: {gcn_weights}")
+   print("  → All neighbours get roughly equal weight")
+
+   # GAT: learned attention (simulated)
+   # Suppose the attention mechanism learns to focus on node 1
+   gat_weights = torch.tensor([0.1, 0.7, 0.05, 0.15])  # learned
+   print(f"\nGAT weights for node 0: {gat_weights}")
+   print("  → Node 1 (informative) gets most attention")
+
+   gcn_output = gcn_weights @ H
+   gat_output = gat_weights @ H
+   print(f"\nGCN output: {gcn_output}  (diluted by noise)")
+   print(f"GAT output: {gat_output}  (focused on signal)")
+   #+end_src
+
+   *JAX*
+
+   #+begin_src python
+   import jax
+   import jax.numpy as jnp
+
+   # 4 nodes: node 0 connects to 1, 2, 3
+   A = jnp.array([[0,1,1,1],
+                  [1,0,0,0],
+                  [1,0,0,0],
+                  [1,0,0,0]], dtype=float)
+
+   # Features: node 1 is very relevant, node 2 is noise, node 3 is moderate
+   H = jnp.array([[0.0, 0.0],   # node 0
+                  [1.0, 0.0],   # node 1 (signal)
+                  [0.0, 0.0],   # node 2 (noise)
+                  [0.5, 0.0]])  # node 3 (moderate)
+
+   # GCN: normalised adjacency weights
+   A_hat = A + jnp.eye(4)
+   D_inv = jnp.diag(1.0 / A_hat.sum(axis=1))
+   gcn_weights = (D_inv @ A_hat)[0]  # weights for node 0
+   print(f"GCN weights for node 0: {gcn_weights}")
+   print("  → All neighbours get roughly equal weight")
+
+   # GAT: learned attention (simulated)
+   # Suppose the attention mechanism learns to focus on node 1
+   gat_weights = jnp.array([0.1, 0.7, 0.05, 0.15])  # learned
+   print(f"\nGAT weights for node 0: {gat_weights}")
+   print("  → Node 1 (informative) gets most attention")
+
+   gcn_output = gcn_weights @ H
+   gat_output = gat_weights @ H
+   print(f"\nGCN output: {gcn_output}  (diluted by noise)")
+   print(f"GAT output: {gat_output}  (focused on signal)")
+   #+end_src
+
+   *Jacobi (Rust)*
+
+   #+begin_src rust
+   use jacobi::prelude::*;
+
+   fn main() -> Result<()> {
+       let a = Tensor::from_f32(
+           &[
+               0.0, 1.0, 1.0, 1.0,
+               1.0, 0.0, 0.0, 0.0,
+               1.0, 0.0, 0.0, 0.0,
+               1.0, 0.0, 0.0, 0.0,
+           ],
+           &[4, 4],
+       );
+       let h = Tensor::from_f32(&[0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.5, 0.0], &[4, 2]);
+
+       // GCN: uniform normalised adjacency weights
+       let a_hat = &a + Tensor::eye(4);
+       let d_inv = (1.0 / a_hat.sum_axis(1)).diag();
+       let gcn_weights = d_inv.matmul(&a_hat).index(0);
+
+       // GAT: learned attention weights focusing on node 1
+       let gat_weights = Tensor::from_f32(&[0.1, 0.7, 0.05, 0.15], &[4]);
+
+       let gcn_output = gcn_weights.unsqueeze(0).matmul(&h).squeeze(0);
+       let gat_output = gat_weights.unsqueeze(0).matmul(&h).squeeze(0);
+
+       println!("GCN weights: {:?} -> output: {:?}", gcn_weights.to_vec_f32()?, gcn_output.to_vec_f32()?);
+       println!("GAT weights: {:?} -> output: {:?}", gat_weights.to_vec_f32()?, gat_output.to_vec_f32()?);
+       Ok(())
+   }
+   #+end_src
+
+3. Demonstrate the benefit of positional encodings. Compute Laplacian eigenvector encodings for a graph and show that structurally similar nodes get similar encodings.
+
+   *PyTorch*
+
+   #+begin_src python
+   import torch
+   import matplotlib.pyplot as plt
+
+   # Barbell graph: two cliques connected by a bridge
+   n = 10
+   A = torch.zeros((n, n))
+   # Clique 1: nodes 0-4
+   for i in range(5):
+       for j in range(i + 1, 5):
+           A[i, j] = A[j, i] = 1.0
+   # Clique 2: nodes 5-9
+   for i in range(5, 10):
+       for j in range(i + 1, 10):
+           A[i, j] = A[j, i] = 1.0
+   # Bridge
+   A[4, 5] = A[5, 4] = 1.0
+
+   D = torch.diag(A.sum(dim=1))
+   L = D - A
+   eigenvalues, eigenvectors = torch.linalg.eigh(L)
+
+   # Use first 3 non-trivial eigenvectors as positional encoding
+   pe = eigenvectors[:, 1:4]
+
+   print("Laplacian Positional Encodings:")
+   for i in range(n):
+       group = "Clique 1" if i < 5 else "Clique 2"
+       bridge = " (bridge)" if i in [4, 5] else ""
+       print(f"  Node {i} ({group}{bridge}): {pe[i].tolist()}")
+
+   pe_np = pe.numpy()
+   plt.scatter(pe_np[:5, 0], pe_np[:5, 1], c="#3498db", s=80, label="Clique 1")
+   plt.scatter(pe_np[5:, 0], pe_np[5:, 1], c="#e74c3c", s=80, label="Clique 2")
+   plt.scatter(pe_np[[4, 5], 0], pe_np[[4, 5], 1], c="black", s=120, marker="*",
+               label="Bridge nodes", zorder=5)
+   plt.legend(); plt.grid(True)
+   plt.title("Laplacian Eigenvector Positional Encodings")
+   plt.xlabel("Eigenvector 1"); plt.ylabel("Eigenvector 2")
+   plt.show()
+   #+end_src
+
+   *JAX*
+
+   #+begin_src python
+   import jax.numpy as jnp
+   import matplotlib.pyplot as plt
+
+   # Barbell graph: two cliques connected by a bridge
+   n = 10
+   A = jnp.zeros((n, n))
+   # Clique 1: nodes 0-4
+   for i in range(5):
+       for j in range(i+1, 5):
+           A = A.at[i,j].set(1).at[j,i].set(1)
+   # Clique 2: nodes 5-9
+   for i in range(5, 10):
+       for j in range(i+1, 10):
+           A = A.at[i,j].set(1).at[j,i].set(1)
+   # Bridge
+   A = A.at[4,5].set(1).at[5,4].set(1)
+
+   D = jnp.diag(A.sum(axis=1))
+   L = D - A
+   eigenvalues, eigenvectors = jnp.linalg.eigh(L)
+
+   # Use first 3 non-trivial eigenvectors as positional encoding
+   pe = eigenvectors[:, 1:4]
+
+   print("Laplacian Positional Encodings:")
+   for i in range(n):
+       group = "Clique 1" if i < 5 else "Clique 2"
+       bridge = " (bridge)" if i in [4, 5] else ""
+       print(f"  Node {i} ({group}{bridge}): {pe[i]}")
+
+   plt.scatter(pe[:5, 0], pe[:5, 1], c="#3498db", s=80, label="Clique 1")
+   plt.scatter(pe[5:, 0], pe[5:, 1], c="#e74c3c", s=80, label="Clique 2")
+   plt.scatter(pe[[4,5], 0], pe[[4,5], 1], c="black", s=120, marker="*",
+               label="Bridge nodes", zorder=5)
+   plt.legend(); plt.grid(True)
+   plt.title("Laplacian Eigenvector Positional Encodings")
+   plt.xlabel("Eigenvector 1"); plt.ylabel("Eigenvector 2")
+   plt.show()
+   #+end_src
+
+   *Jacobi (Rust)*
+
+   #+begin_src rust
+   use jacobi::prelude::*;
+   use jacobi::io::plot::Figure;
+
+   fn main() -> Result<()> {
+       let n = 10usize;
+       let mut adj = vec![0.0f32; n * n];
+       for i in 0..5 {
+           for j in (i + 1)..5 {
+               adj[i * n + j] = 1.0;
+               adj[j * n + i] = 1.0;
+           }
+       }
+       for i in 5..10 {
+           for j in (i + 1)..10 {
+               adj[i * n + j] = 1.0;
+               adj[j * n + i] = 1.0;
+           }
+       }
+       adj[4 * n + 5] = 1.0;
+       adj[5 * n + 4] = 1.0;
+
+       let a = Tensor::from_f32(&adj, &[n, n]);
+       let l = a.sum_axis(1).diag() - &a;
+       let (_, eigenvectors) = l.eigh();
+
+       // First 3 non-trivial eigenvectors as Laplacian positional encodings
+       let pe = eigenvectors.slice_axis(1, 1, 4); // [10, 3]
+       let pe_vals = pe.to_vec_f32()?;
+       for i in 0..n {
+           let group = if i < 5 { "Clique 1" } else { "Clique 2" };
+           let bridge = if i == 4 || i == 5 { " (bridge)" } else { "" };
+           println!("  Node {i} ({group}{bridge}): {:?}", &pe_vals[3 * i..3 * (i + 1)]);
+       }
+
+       let c1 = pe.slice_axis(0, 0, 5);
+       let c2 = pe.slice_axis(0, 5, 10);
+       let br = pe.slice_axis(0, 4, 6);
+       Figure::new()
+           .title("Laplacian Eigenvector Positional Encodings")
+           .xlabel("Eigenvector 1")
+           .ylabel("Eigenvector 2")
+           .scatter(&c1.slice_axis(1, 0, 1).squeeze(1), &c1.slice_axis(1, 1, 2).squeeze(1), Some("Clique 1"))?
+           .scatter(&c2.slice_axis(1, 0, 1).squeeze(1), &c2.slice_axis(1, 1, 2).squeeze(1), Some("Clique 2"))?
+           .scatter(&br.slice_axis(1, 0, 1).squeeze(1), &br.slice_axis(1, 1, 2).squeeze(1), Some("Bridge nodes"))?
+           .save_svg("laplacian_pe.svg")?;
+       Ok(())
+   }
+   #+end_src

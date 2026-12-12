@@ -1,0 +1,1022 @@
+* x86 and AVX
+:PROPERTIES:
+:CUSTOM_ID: x86-and-avx
+:END:
+/x86 processors from Intel and AMD dominate data centre servers where most ML training and serving take place. Following ARM SIMD in file 6, this file covers the evolution of x86 SIMD, AVX and AVX2 intrinsics programming, AVX-512, Intel AVX10, Intel AMX for matrix operations, memory alignment, performance pitfalls, and profiling./
+
+- Having explored ARM's NEON, SVE, and SME2 extensions in file 6, we now turn to the *x86* ecosystem that powers most cloud virtual machines on AWS, GCP, and Azure. Even in GPU-heavy training clusters, critical stages such as data loading, preprocessing, tokenisation, and checkpointing run on host x86 CPUs, so vectorising these paths with AVX and AMX meaningfully improves end-to-end throughput.
+
+** The x86 SIMD Evolution
+:PROPERTIES:
+:CUSTOM_ID: the-x86-simd-evolution
+:END:
+- x86 SIMD has evolved through progressively wider vector registers and, more recently, dedicated 2D matrix tiles.
+
+| Generation | Year  | Register Width      | Registers        | Key Features                                     |
+|------------+-------+---------------------+------------------+--------------------------------------------------|
+| MMX        | 1997  | 64-bit              | 8 (mm0-7)        | Integer only, shared with FPU                    |
+| SSE        | 1999  | 128-bit             | 8 (xmm0-7)       | 4 floats, dedicated registers                    |
+| SSE2       | 2001  | 128-bit             | 8/16             | 2 doubles, integer operations                    |
+| AVX        | 2011  | 256-bit             | 16 (ymm0-15)     | 8 floats, 3-operand instructions                 |
+| AVX2       | 2013  | 256-bit             | 16               | Integer 256-bit, FMA, gather                     |
+| AVX-512    | 2017  | 512-bit             | 32 (zmm0-31)     | 16 floats, mask registers, scatter               |
+| AMX        | 2023  | 2D tile registers   | 8 tiles (tmm0-7) | Matrix multiply (BF16, INT8, later FP16 and FP8) |
+| AVX10      | 2024+ | 256-bit and 512-bit | 32 (ymm/zmm)     | Converged, versioned successor to AVX-512        |
+
+- Each generation doubled vector throughput. Code built with SSE2 runs on every modern x86-64 CPU, AVX2 is universal on CPUs since 2013, AVX-512 powers Intel Xeon and AMD Zen 4 and Zen 5 processors, AMX arrived on Intel Sapphire Rapids and later Xeon servers, and *AVX10* unifies Intel's vector roadmap across future performance and efficiency cores.
+
+- *Backward compatibility*: x86 SSE registers (xmm) are the lower 128 bits of AVX registers (ymm), which are the lower 256 bits of AVX-512 registers (zmm). Old SSE code runs on new CPUs without modification.
+
+** AVX2 Programming
+:PROPERTIES:
+:CUSTOM_ID: avx2-programming
+:END:
+- AVX2 operates on 256-bit registers (YMM), processing 8 floats or 4 doubles simultaneously. It is the sweet spot for portable high-performance code: available on virtually all modern x86 CPUs (2013+).
+
+*** Intrinsics Naming Convention
+:PROPERTIES:
+:CUSTOM_ID: intrinsics-naming-convention
+:END:
+- All x86 intrinsics follow the pattern: =_mm[width]_[operation]_[type]=
+
+  - =_mm= = MMX/SSE (128-bit), =_mm256= = AVX (256-bit), =_mm512= = AVX-512 (512-bit)
+  - Operation: =add=, =mul=, =fmadd=, =load=, =store=, =set=, etc.
+  - Type: =ps= = packed single (float32), =pd= = packed double (float64), =epi32= = packed int32, =si256= = 256-bit integer
+
+*C++*
+
+#+begin_src cpp
+#include <immintrin.h>  // all x86 SIMD intrinsics
+
+// Data types
+__m256  a;   // 256-bit register holding 8 float32s
+__m256d b;   // 256-bit register holding 4 float64s
+__m256i c;   // 256-bit register holding integers (8x32, 16x16, or 32x8)
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+use std::arch::x86_64::*; // all x86_64 SIMD intrinsics
+
+// Data types
+// __m256  — 256-bit register holding 8 f32s
+// __m256d — 256-bit register holding 4 f64s
+// __m256i — 256-bit register holding integers (8x i32, 16x i16, or 32x i8)
+#[target_feature(enable = "avx")]
+pub fn avx_types_demo() -> (__m256, __m256d, __m256i) {
+    let a: __m256 = _mm256_setzero_ps();
+    let b: __m256d = _mm256_setzero_pd();
+    let c: __m256i = _mm256_setzero_si256();
+    (a, b, c)
+}
+#+end_src
+
+*** Loading and Storing Data
+:PROPERTIES:
+:CUSTOM_ID: loading-and-storing-data
+:END:
+*C++*
+
+#+begin_src cpp
+// Load 8 floats from memory
+__m256 v = _mm256_loadu_ps(ptr);      // unaligned load (works with any address)
+__m256 v = _mm256_load_ps(ptr);       // aligned load (ptr must be 32-byte aligned, faster)
+
+// Store 8 floats to memory
+_mm256_storeu_ps(out_ptr, v);          // unaligned store
+_mm256_store_ps(out_ptr, v);           // aligned store
+
+// Broadcast a single value to all 8 lanes
+__m256 ones = _mm256_set1_ps(1.0f);    // [1, 1, 1, 1, 1, 1, 1, 1]
+
+// Set individual values (rarely needed)
+__m256 v = _mm256_set_ps(7,6,5,4,3,2,1,0);  // note: reverse order!
+
+// Zero register
+__m256 z = _mm256_setzero_ps();
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+use std::arch::x86_64::*;
+
+#[target_feature(enable = "avx")]
+pub unsafe fn load_store_demo(
+    ptr: *const f32,
+    aligned_ptr: *const f32,
+    out_ptr: *mut f32,
+    aligned_out: *mut f32,
+) {
+    // Load 8 floats from memory
+    let v_unaligned: __m256 = unsafe { _mm256_loadu_ps(ptr) };      // unaligned load (any address)
+    let v_aligned: __m256 = unsafe { _mm256_load_ps(aligned_ptr) }; // aligned load (32-byte aligned)
+
+    // Store 8 floats to memory
+    unsafe { _mm256_storeu_ps(out_ptr, v_unaligned) };              // unaligned store
+    unsafe { _mm256_store_ps(aligned_out, v_aligned) };             // aligned store
+
+    // Broadcast a single value to all 8 lanes
+    let _ones: __m256 = _mm256_set1_ps(1.0);                        // [1, 1, 1, 1, 1, 1, 1, 1]
+
+    // Set individual values (rarely needed; note reverse order!)
+    let _v: __m256 = _mm256_set_ps(7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0, 0.0);
+
+    // Zero register
+    let _z: __m256 = _mm256_setzero_ps();
+}
+#+end_src
+
+*** Arithmetic
+:PROPERTIES:
+:CUSTOM_ID: arithmetic
+:END:
+*C++*
+
+#+begin_src cpp
+__m256 c = _mm256_add_ps(a, b);        // c[i] = a[i] + b[i]
+__m256 d = _mm256_mul_ps(a, b);        // d[i] = a[i] * b[i]
+__m256 e = _mm256_sub_ps(a, b);        // e[i] = a[i] - b[i]
+__m256 f = _mm256_div_ps(a, b);        // f[i] = a[i] / b[i] (slower than mul)
+
+// Fused Multiply-Add: r = a * b + c (one instruction, one rounding)
+__m256 r = _mm256_fmadd_ps(a, b, c);   // THE most important instruction for ML
+
+// Min and max
+__m256 mn = _mm256_min_ps(a, b);       // min(a[i], b[i]) — useful for clipping
+__m256 mx = _mm256_max_ps(a, b);       // max(a[i], b[i]) — useful for ReLU
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+use std::arch::x86_64::*;
+
+#[target_feature(enable = "avx,fma")]
+pub fn arithmetic_demo(a: __m256, b: __m256) -> __m256 {
+    let c = _mm256_add_ps(a, b);        // c[i] = a[i] + b[i]
+    let _d = _mm256_mul_ps(a, b);       // d[i] = a[i] * b[i]
+    let _e = _mm256_sub_ps(a, b);       // e[i] = a[i] - b[i]
+    let _f = _mm256_div_ps(a, b);       // f[i] = a[i] / b[i] (slower than mul)
+
+    // Fused Multiply-Add: r = a * b + c (one instruction, one rounding)
+    let r = _mm256_fmadd_ps(a, b, c);   // THE most important instruction for ML
+
+    // Min and max
+    let _mn = _mm256_min_ps(a, b);      // min(a[i], b[i]) — useful for clipping
+    let _mx = _mm256_max_ps(a, b);      // max(a[i], b[i]) — useful for ReLU
+    r
+}
+#+end_src
+
+*** Practical Example: AVX2 Dot Product
+:PROPERTIES:
+:CUSTOM_ID: practical-example-avx2-dot-product
+:END:
+*C++*
+
+#+begin_src cpp
+#include <immintrin.h>
+
+float dot_avx2(const float* a, const float* b, int n) {
+    __m256 sum = _mm256_setzero_ps();  // 8 accumulators initialised to 0
+
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 va = _mm256_loadu_ps(a + i);
+        __m256 vb = _mm256_loadu_ps(b + i);
+        sum = _mm256_fmadd_ps(va, vb, sum);  // sum += va * vb
+    }
+
+    // Horizontal reduction: sum the 8 elements of sum
+    // Step 1: add upper 128 bits to lower 128 bits
+    __m128 hi = _mm256_extractf128_ps(sum, 1);
+    __m128 lo = _mm256_castps256_ps128(sum);
+    __m128 sum128 = _mm_add_ps(hi, lo);        // 4 partial sums
+
+    // Step 2: horizontal add within 128-bit register
+    sum128 = _mm_hadd_ps(sum128, sum128);       // [a+b, c+d, a+b, c+d]
+    sum128 = _mm_hadd_ps(sum128, sum128);       // [a+b+c+d, ...]
+
+    float result = _mm_cvtss_f32(sum128);       // extract scalar
+
+    // Scalar cleanup
+    for (; i < n; i++) {
+        result += a[i] * b[i];
+    }
+
+    return result;
+}
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+use std::arch::x86_64::*;
+
+#[target_feature(enable = "avx2,fma")]
+pub fn dot_avx2(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
+    let mut sum = _mm256_setzero_ps(); // 8 accumulators initialised to 0
+
+    let mut i = 0;
+    while i + 8 <= n {
+        let (va, vb) = unsafe {
+            (_mm256_loadu_ps(a.as_ptr().add(i)), _mm256_loadu_ps(b.as_ptr().add(i)))
+        };
+        sum = _mm256_fmadd_ps(va, vb, sum); // sum += va * vb
+        i += 8;
+    }
+
+    // Horizontal reduction: sum the 8 elements of sum
+    // Step 1: add upper 128 bits to lower 128 bits
+    let hi: __m128 = _mm256_extractf128_ps(sum, 1);
+    let lo: __m128 = _mm256_castps256_ps128(sum);
+    let mut sum128 = _mm_add_ps(hi, lo);        // 4 partial sums
+
+    // Step 2: horizontal add within 128-bit register
+    sum128 = _mm_hadd_ps(sum128, sum128);       // [a+b, c+d, a+b, c+d]
+    sum128 = _mm_hadd_ps(sum128, sum128);       // [a+b+c+d, ...]
+
+    let mut result = _mm_cvtss_f32(sum128);     // extract scalar
+
+    // Scalar cleanup
+    while i < n {
+        result += a[i] * b[i];
+        i += 1;
+    }
+
+    result
+}
+#+end_src
+
+- *Why the horizontal reduction is ugly*: SIMD is designed for vertical operations (lane 0 with lane 0, lane 1 with lane 1). Horizontal operations (summing across lanes) fight the hardware. This is why dot products have the awkward reduction code at the end. The vectorised loop is clean; the reduction is boilerplate.
+
+- *Performance*: compared to the NEON version (file 06), AVX2 processes 8 floats per iteration vs NEON's 4. For long vectors, this is a 2x speedup over NEON (ignoring memory bandwidth limits).
+
+*** Practical Example: AVX2 Softmax (Simplified)
+:PROPERTIES:
+:CUSTOM_ID: practical-example-avx2-softmax-simplified
+:END:
+- Softmax requires: find the max, subtract it, exponentiate, sum, divide. Here is the max-finding step:
+
+*C++*
+
+#+begin_src cpp
+float vector_max_avx2(const float* data, int n) {
+    __m256 max_vec = _mm256_set1_ps(-INFINITY);
+
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 v = _mm256_loadu_ps(data + i);
+        max_vec = _mm256_max_ps(max_vec, v);
+    }
+
+    // Reduce 8 maxes to 1
+    __m128 hi = _mm256_extractf128_ps(max_vec, 1);
+    __m128 lo = _mm256_castps256_ps128(max_vec);
+    __m128 max128 = _mm_max_ps(hi, lo);
+
+    // Shuffle and max to find the single maximum
+    max128 = _mm_max_ps(max128, _mm_shuffle_ps(max128, max128, 0b01001110));
+    max128 = _mm_max_ps(max128, _mm_shuffle_ps(max128, max128, 0b10110001));
+
+    float result = _mm_cvtss_f32(max128);
+
+    for (; i < n; i++) {
+        result = result > data[i] ? result : data[i];
+    }
+
+    return result;
+}
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+use std::arch::x86_64::*;
+
+#[target_feature(enable = "avx2")]
+pub fn vector_max_avx2(data: &[f32]) -> f32 {
+    let n = data.len();
+    let mut max_vec = _mm256_set1_ps(f32::NEG_INFINITY);
+
+    let mut i = 0;
+    while i + 8 <= n {
+        let v = unsafe { _mm256_loadu_ps(data.as_ptr().add(i)) };
+        max_vec = _mm256_max_ps(max_vec, v);
+        i += 8;
+    }
+
+    // Reduce 8 maxes to 1
+    let hi: __m128 = _mm256_extractf128_ps(max_vec, 1);
+    let lo: __m128 = _mm256_castps256_ps128(max_vec);
+    let mut max128 = _mm_max_ps(hi, lo);
+
+    // Shuffle and max to find the single maximum
+    max128 = _mm_max_ps(max128, _mm_shuffle_ps(max128, max128, 0b01001110));
+    max128 = _mm_max_ps(max128, _mm_shuffle_ps(max128, max128, 0b10110001));
+
+    let mut result = _mm_cvtss_f32(max128);
+
+    while i < n {
+        result = result.max(data[i]);
+        i += 1;
+    }
+
+    result
+}
+#+end_src
+
+- The =_mm_shuffle_ps= instruction rearranges elements within a register. The binary constant =0b01001110= controls which elements go where. This is called a *permutation*, and it connects directly to permutation matrices (chapter 2): shuffling SIMD lanes is the hardware equivalent of multiplying by a permutation matrix.
+
+** AVX-512
+:PROPERTIES:
+:CUSTOM_ID: avx-512
+:END:
+- AVX-512 doubles the width again: 512-bit registers (ZMM), processing 16 floats simultaneously.
+
+*C++*
+
+#+begin_src cpp
+__m512 a = _mm512_loadu_ps(ptr);                // load 16 floats
+__m512 c = _mm512_fmadd_ps(a, b, c);            // 16 FMAs at once
+float sum = _mm512_reduce_add_ps(a);             // built-in horizontal sum (no manual reduction!)
+
+// Mask operations: operate on a subset of lanes
+__mmask16 mask = _mm512_cmpgt_ps_mask(a, zero);  // which lanes are > 0?
+__m512 relu = _mm512_maskz_mov_ps(mask, a);       // zero out negative lanes = ReLU
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+use std::arch::x86_64::*;
+
+#[target_feature(enable = "avx512f")]
+pub unsafe fn avx512_demo(ptr: *const f32, b: __m512, mut c: __m512) -> (f32, __m512) {
+    let a: __m512 = unsafe { _mm512_loadu_ps(ptr) };             // load 16 floats
+    c = _mm512_fmadd_ps(a, b, c);                                // 16 FMAs at once
+    let sum: f32 = _mm512_reduce_add_ps(c);                      // built-in horizontal sum
+
+    // Mask operations: operate on a subset of lanes
+    let zero = _mm512_setzero_ps();
+    let mask: __mmask16 = _mm512_cmp_ps_mask(a, zero, _CMP_GT_OQ); // which lanes are > 0?
+    let relu: __m512 = _mm512_maskz_mov_ps(mask, a);               // zero out negative lanes = ReLU
+    (sum, relu)
+}
+#+end_src
+
+- *Mask registers* (=__mmask16=) are AVX-512's most powerful feature. Each bit controls whether a lane participates in an operation. This replaces the scalar cleanup loop: the last iteration uses a mask where only the valid lanes are active, handling any vector length without a separate scalar loop.
+
+- *AVX-512 frequency throttling* was a notable caveat on older Intel Xeon generations, where running heavy 512-bit instructions temporarily lowered clock speeds to stay within thermal limits. Modern server processors (including recent Intel Xeon and AMD EPYC Zen 4 and Zen 5 designs) have largely reduced or eliminated this penalty, making 512-bit execution consistently worthwhile for sustained numerical and ML loops.
+
+*** Intel AVX10
+:PROPERTIES:
+:CUSTOM_ID: intel-avx10
+:END:
+- Legacy AVX-512 suffered from severe *ISA fragmentation*. Different CPU generations exposed dozens of separate feature flags (such as =AVX512F=, =AVX512BW=, =AVX512VL=, and =AVX512VNNI=), and hybrid client processors disabled AVX-512 altogether because their Efficiency cores (E-cores) lacked 512-bit execution units.
+
+- *Intel AVX10* replaces that patchwork with a single, numbered, versioned vector architecture designed to span both P-cores and E-cores cleanly. *AVX10.1* (introduced on Intel Xeon 6 Granite Rapids P-cores) serves as the transition bridge carrying the established 512-bit AVX-512 instruction set into the unified AVX10 framework. *AVX10.2* (targeted by next-generation Xeon processors such as Diamond Rapids alongside Intel APX, which doubles general-purpose registers from 16 to 32) expands the instruction set with new AI data conversions, media instructions, and converged 256-bit and 512-bit vector support across server and client chips.
+
+** Intel AMX (Advanced Matrix Extensions)
+:PROPERTIES:
+:CUSTOM_ID: intel-amx-advanced-matrix-extensions
+:END:
+- *AMX* (Advanced Matrix Extensions) adds dedicated 2D matrix multiply engines to Intel Xeon cores, paralleling ARM SME2 (file 6) and NVIDIA Tensor Cores (chapter 19). Instead of 1D SIMD vectors, AMX operates on eight architectural *tile registers* (=tmm0= through =tmm7=), each storing a 2D block of up to 16 rows by 64 bytes (1 KB per tile).
+
+*C++*
+
+#+begin_src cpp
+#include <immintrin.h>
+
+// AMX tile multiply: C += A * B (in BF16)
+// A is 16x32 BF16, B is 32x16 BF16, C is 16x16 FP32
+_tile_loadd(0, a_ptr, stride_a);   // load tile 0 from A
+_tile_loadd(1, b_ptr, stride_b);   // load tile 1 from B
+_tile_dpbf16ps(2, 0, 1);           // tile 2 += tile 0 * tile 1 (BF16 matmul, FP32 accumulation)
+_tile_stored(2, c_ptr, stride_c);  // store tile 2 to C
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+// Nightly Rust exposes Intel AMX tile intrinsics in std::arch::x86_64
+#![feature(x86_amx_intrinsics)]
+use std::arch::x86_64::*;
+
+// AMX tile multiply: C += A * B (in BF16)
+// A is 16x32 BF16, B is 32x16 BF16, C is 16x16 FP32
+#[target_feature(enable = "amx-tile,amx-bf16")]
+pub unsafe fn amx_bf16_tile(
+    a_ptr: *const u8,
+    stride_a: usize,
+    b_ptr: *const u8,
+    stride_b: usize,
+    c_ptr: *mut u8,
+    stride_c: usize,
+) {
+    unsafe {
+        _tile_loadd(0, a_ptr, stride_a);   // load tile 0 from A
+        _tile_loadd(1, b_ptr, stride_b);   // load tile 1 from B
+        _tile_dpbf16ps(2, 0, 1);           // tile 2 += tile 0 * tile 1 (BF16 matmul, FP32 acc)
+        _tile_stored(2, c_ptr, stride_c);  // store tile 2 to C
+    }
+}
+#+end_src
+
+- A single =_tile_dpbf16ps= instruction executes a \(16 \times 32\) by \(32 \times 16\) BF16 matrix multiply with FP32 accumulation, delivering hundreds of fused multiply-add operations per cycle for dense projection and attention layers.
+
+- AMX debuted with *BF16* and *INT8* support on Intel Sapphire Rapids and Emerald Rapids, added *FP16* on Xeon 6 (Granite Rapids), and expands to *FP8* on next-generation Diamond Rapids processors. In practice, CPU inference engines pair AMX for dense GEMM tiles with AVX-512 or AVX10 for element-wise activations, layer normalisation, and softmax, letting server CPUs serve medium-sized models and low-latency recommendation workloads without a discrete GPU.
+
+** Memory Alignment
+:PROPERTIES:
+:CUSTOM_ID: memory-alignment
+:END:
+- *Aligned memory access* is when the data address is a multiple of the vector register width (16 bytes for SSE, 32 bytes for AVX, 64 bytes for AVX-512). Aligned access is faster on some CPUs and required by =_mm256_load_ps= (as opposed to =_mm256_loadu_ps=).
+
+*C++*
+
+#+begin_src cpp
+// Allocate aligned memory
+float* data = (float*)aligned_alloc(32, n * sizeof(float));  // 32-byte aligned for AVX
+
+// C++ aligned allocation
+#include <new>
+float* data = new (std::align_val_t(32)) float[n];
+
+// Alternatively, use the compiler attribute
+alignas(32) float data[1024];
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+use std::alloc::{Layout, alloc_zeroed};
+
+// 1. Allocate 32-byte aligned heap memory manually (equivalent to aligned_alloc)
+pub unsafe fn alloc_aligned_f32(n: usize) -> (*mut f32, Layout) {
+    let layout = Layout::from_size_align(n * size_of::<f32>(), 32).unwrap();
+    let ptr = unsafe { alloc_zeroed(layout) as *mut f32 };
+    assert!(!ptr.is_null());
+    (ptr, layout) // free later with `std::alloc::dealloc(ptr as *mut u8, layout)`
+}
+
+// 2. Safe 32-byte aligned heap buffer via an aligned wrapper type
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+pub struct AvxBlock([f32; 8]);
+
+// `vec![AvxBlock([0.0; 8]); n / 8]` is guaranteed 32-byte aligned
+
+// 3. Stack / static aligned array (equivalent to `alignas(32) float data[1024]`)
+#[repr(align(32))]
+pub struct AlignedBuffer(pub [f32; 1024]);
+#+end_src
+
+- *In practice*: on modern CPUs (Haswell and later), unaligned loads (=loadu=) are almost as fast as aligned loads when the data does not cross a cache line boundary. The performance penalty of unaligned access has largely disappeared, but cache line splits (data spanning two 64-byte cache lines) can still cause a ~2x slowdown for that specific load. Aligned allocation avoids this entirely.
+
+** Performance Pitfalls
+:PROPERTIES:
+:CUSTOM_ID: performance-pitfalls
+:END:
+- *AVX-SSE transition penalty*: on older Intel CPUs (pre-Skylake), switching between AVX (256-bit) and SSE (128-bit) instructions caused a penalty (~70 cycles). This is why you should use =_mm256_zeroupper()= (or =vzeroupper= instruction) before returning from a function that uses AVX, to clear the upper 128 bits of YMM registers. Modern CPUs (Skylake+) do not have this penalty.
+
+- *Register pressure*: AVX2 has 16 YMM registers. If your kernel uses too many variables, the compiler spills registers to the stack (memory), destroying performance. Keep inner loops simple with few live variables.
+
+- *Data dependencies*: =sum = _mm256_fmadd_ps(a, b, sum)= has a dependency on =sum=: each iteration must wait for the previous FMA to complete (~4-5 cycles latency). The fix: use multiple independent accumulators and reduce at the end:
+
+*C++*
+
+#+begin_src cpp
+// Single accumulator: limited by FMA latency (4-5 cycles)
+__m256 sum = _mm256_setzero_ps();
+for (...) {
+    sum = _mm256_fmadd_ps(a, b, sum);  // each depends on previous
+}
+
+// Four accumulators: 4x throughput (hide latency)
+__m256 sum0 = _mm256_setzero_ps();
+__m256 sum1 = _mm256_setzero_ps();
+__m256 sum2 = _mm256_setzero_ps();
+__m256 sum3 = _mm256_setzero_ps();
+for (...) {
+    sum0 = _mm256_fmadd_ps(a0, b0, sum0);  // independent
+    sum1 = _mm256_fmadd_ps(a1, b1, sum1);  // independent
+    sum2 = _mm256_fmadd_ps(a2, b2, sum2);  // independent
+    sum3 = _mm256_fmadd_ps(a3, b3, sum3);  // independent
+}
+sum0 = _mm256_add_ps(sum0, sum1);
+sum2 = _mm256_add_ps(sum2, sum3);
+sum0 = _mm256_add_ps(sum0, sum2);
+#+end_src
+
+*Rust*
+
+#+begin_src rust
+use std::arch::x86_64::*;
+
+// Single accumulator: limited by FMA latency (4-5 cycles)
+#[target_feature(enable = "avx2,fma")]
+pub fn dot_single_acc(a: &[f32], b: &[f32]) -> __m256 {
+    let n = a.len().min(b.len());
+    let mut sum = _mm256_setzero_ps();
+    let mut i = 0;
+    while i + 8 <= n {
+        let (va, vb) = unsafe {
+            (_mm256_loadu_ps(a.as_ptr().add(i)), _mm256_loadu_ps(b.as_ptr().add(i)))
+        };
+        sum = _mm256_fmadd_ps(va, vb, sum); // each depends on previous
+        i += 8;
+    }
+    sum
+}
+
+// Four accumulators: 4x throughput (hide FMA latency)
+#[target_feature(enable = "avx2,fma")]
+pub fn dot_four_acc(a: &[f32], b: &[f32]) -> __m256 {
+    let n = a.len().min(b.len());
+    let mut sum0 = _mm256_setzero_ps();
+    let mut sum1 = _mm256_setzero_ps();
+    let mut sum2 = _mm256_setzero_ps();
+    let mut sum3 = _mm256_setzero_ps();
+    let mut i = 0;
+    while i + 32 <= n {
+        unsafe {
+            let ap = a.as_ptr().add(i);
+            let bp = b.as_ptr().add(i);
+            sum0 = _mm256_fmadd_ps(_mm256_loadu_ps(ap),          _mm256_loadu_ps(bp),          sum0);
+            sum1 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(8)),   _mm256_loadu_ps(bp.add(8)),   sum1);
+            sum2 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(16)),  _mm256_loadu_ps(bp.add(16)),  sum2);
+            sum3 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(24)),  _mm256_loadu_ps(bp.add(24)),  sum3);
+        }
+        i += 32;
+    }
+    let s01 = _mm256_add_ps(sum0, sum1);
+    let s23 = _mm256_add_ps(sum2, sum3);
+    _mm256_add_ps(s01, s23)
+}
+#+end_src
+
+- This is *loop unrolling* to hide latency. The CPU can issue the FMAs back-to-back because they write to different registers. This is one of the most impactful micro-optimisations in numerical code.
+
+** Profiling
+:PROPERTIES:
+:CUSTOM_ID: profiling
+:END:
+- *Performance counters* provide hardware-level measurements:
+
+#+begin_src sh
+# Linux perf (requires kernel support)
+perf stat ./my_program                    # basic counters: cycles, instructions, IPC
+perf stat -e cache-misses,cache-references ./my_program  # cache behaviour
+perf record -g ./my_program && perf report              # call graph profiling
+
+# Intel VTune (detailed x86 profiling)
+vtune -collect hotspots -- ./my_program
+vtune -collect memory-access -- ./my_program   # memory bandwidth analysis
+#+end_src
+
+- *What to look for*:
+  - *IPC* (Instructions Per Cycle): how efficiently the CPU is used. IPC > 2 is good. IPC < 1 suggests memory stalls or branch mispredictions.
+  - *Cache miss rate*: high L1/L2 miss rates indicate poor data locality. Restructure data access patterns.
+  - *Branch misprediction rate*: > 5% suggests unpredictable branches. Convert to branchless code (SIMD comparisons + blending) if possible.
+  - *FLOPS achieved vs roofline*: compare your measured FLOPS to the roofline model (chapter 19, file 01). If you are below the roofline, there is room for improvement.
+
+** Coding Tasks (compile with g++ or clang++ on x86 --- Intel/AMD)
+:PROPERTIES:
+:CUSTOM_ID: coding-tasks-compile-with-g-or-clang-on-x86--intelamd
+:END:
+1. Write a scalar dot product and an AVX2 dot product. Benchmark both and measure the speedup from 8-wide SIMD.
+
+   *C++*
+
+   #+begin_src cpp
+   // task1_avx_dot.cpp
+   // Compile: g++ -O3 -mavx2 -mfma -o task1 task1_avx_dot.cpp
+
+   #include <iostream>
+   #include <chrono>
+   #include <vector>
+   #include <immintrin.h>
+
+   float dot_scalar(const float* a, const float* b, int n) {
+       float sum = 0.0f;
+       for (int i = 0; i < n; i++) sum += a[i] * b[i];
+       return sum;
+   }
+
+   float dot_avx2(const float* a, const float* b, int n) {
+       __m256 sum = _mm256_setzero_ps();
+       int i = 0;
+       for (; i + 8 <= n; i += 8) {
+           __m256 va = _mm256_loadu_ps(a + i);
+           __m256 vb = _mm256_loadu_ps(b + i);
+           sum = _mm256_fmadd_ps(va, vb, sum);
+       }
+       // Reduce: add upper 128 to lower 128, then horizontal add
+       __m128 hi = _mm256_extractf128_ps(sum, 1);
+       __m128 lo = _mm256_castps256_ps128(sum);
+       __m128 r = _mm_add_ps(hi, lo);
+       r = _mm_hadd_ps(r, r);
+       r = _mm_hadd_ps(r, r);
+       float result = _mm_cvtss_f32(r);
+       for (; i < n; i++) result += a[i] * b[i];
+       return result;
+   }
+
+   int main() {
+       const int N = 10'000'000;
+       std::vector<float> a(N, 1.0f), b(N, 2.0f);
+
+       volatile float s1 = dot_scalar(a.data(), b.data(), N);
+       volatile float s2 = dot_avx2(a.data(), b.data(), N);
+
+       auto bench = [&](auto fn, const char* name) {
+           auto start = std::chrono::high_resolution_clock::now();
+           volatile float s;
+           for (int t = 0; t < 100; t++) s = fn(a.data(), b.data(), N);
+           auto end = std::chrono::high_resolution_clock::now();
+           double ms = std::chrono::duration<double, std::milli>(end - start).count() / 100;
+           std::cout << name << ": " << ms << " ms (result: " << s << ")\n";
+           return ms;
+       };
+
+       double t1 = bench(dot_scalar, "Scalar");
+       double t2 = bench(dot_avx2,   "AVX2  ");
+       std::cout << "Speedup: " << t1 / t2 << "x\n";
+       return 0;
+   }
+   #+end_src
+
+   *Rust*
+
+   #+begin_src rust
+   // task1_avx_dot.rs
+   // Compile (x86_64): rustc -O -C target-cpu=native task1_avx_dot.rs -o task1
+
+   use std::arch::x86_64::*;
+   use std::hint::black_box;
+   use std::time::Instant;
+
+   fn dot_scalar(a: &[f32], b: &[f32]) -> f32 {
+       let n = a.len().min(b.len());
+       let mut sum = 0.0f32;
+       for i in 0..n {
+           sum += a[i] * b[i];
+       }
+       sum
+   }
+
+   #[target_feature(enable = "avx2,fma")]
+   fn dot_avx2(a: &[f32], b: &[f32]) -> f32 {
+       let n = a.len().min(b.len());
+       let mut sum = _mm256_setzero_ps();
+       let mut i = 0;
+       while i + 8 <= n {
+           let (va, vb) = unsafe {
+               (_mm256_loadu_ps(a.as_ptr().add(i)), _mm256_loadu_ps(b.as_ptr().add(i)))
+           };
+           sum = _mm256_fmadd_ps(va, vb, sum);
+           i += 8;
+       }
+       // Reduce: add upper 128 to lower 128, then horizontal add
+       let hi = _mm256_extractf128_ps(sum, 1);
+       let lo = _mm256_castps256_ps128(sum);
+       let mut r = _mm_add_ps(hi, lo);
+       r = _mm_hadd_ps(r, r);
+       r = _mm_hadd_ps(r, r);
+       let mut result = _mm_cvtss_f32(r);
+       while i < n {
+           result += a[i] * b[i];
+           i += 1;
+       }
+       result
+   }
+
+   fn main() {
+       assert!(
+           is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma"),
+           "CPU must support AVX2 and FMA"
+       );
+
+       const N: usize = 10_000_000;
+       let a = vec![1.0f32; N];
+       let b = vec![2.0f32; N];
+
+       let _ = black_box(dot_scalar(&a, &b));
+       let _ = black_box(unsafe { dot_avx2(&a, &b) });
+
+       let bench = |f: fn(&[f32], &[f32]) -> f32, name: &str| -> f64 {
+           let start = Instant::now();
+           let mut s = 0.0f32;
+           for _ in 0..100 {
+               s = black_box(f(black_box(&a), black_box(&b)));
+           }
+           let ms = start.elapsed().as_secs_f64() * 1e3 / 100.0;
+           println!("{name}: {ms:.3} ms (result: {s})");
+           ms
+       };
+
+       let t1 = bench(dot_scalar, "Scalar");
+       let t2 = bench(|x, y| unsafe { dot_avx2(x, y) }, "AVX2  ");
+       println!("Speedup: {:.2}x", t1 / t2);
+   }
+   #+end_src
+
+2. Implement AVX2 ReLU using =_mm256_max_ps= and compare against a scalar loop. Then try with multiple accumulators (loop unrolling) to hide FMA latency.
+
+   *C++*
+
+   #+begin_src cpp
+   // task2_avx_relu.cpp
+   // Compile: g++ -O3 -mavx2 -o task2 task2_avx_relu.cpp
+
+   #include <iostream>
+   #include <chrono>
+   #include <vector>
+   #include <immintrin.h>
+
+   void relu_scalar(const float* in, float* out, int n) {
+       for (int i = 0; i < n; i++) {
+           out[i] = in[i] > 0.0f ? in[i] : 0.0f;
+       }
+   }
+
+   void relu_avx2(const float* in, float* out, int n) {
+       __m256 zero = _mm256_setzero_ps();
+       int i = 0;
+       for (; i + 8 <= n; i += 8) {
+           __m256 x = _mm256_loadu_ps(in + i);
+           _mm256_storeu_ps(out + i, _mm256_max_ps(x, zero));
+       }
+       for (; i < n; i++) out[i] = in[i] > 0.0f ? in[i] : 0.0f;
+   }
+
+   // Unrolled: process 32 floats per iteration (4 x 8)
+   void relu_avx2_unrolled(const float* in, float* out, int n) {
+       __m256 zero = _mm256_setzero_ps();
+       int i = 0;
+       for (; i + 32 <= n; i += 32) {
+           __m256 x0 = _mm256_loadu_ps(in + i);
+           __m256 x1 = _mm256_loadu_ps(in + i + 8);
+           __m256 x2 = _mm256_loadu_ps(in + i + 16);
+           __m256 x3 = _mm256_loadu_ps(in + i + 24);
+           _mm256_storeu_ps(out + i,      _mm256_max_ps(x0, zero));
+           _mm256_storeu_ps(out + i + 8,  _mm256_max_ps(x1, zero));
+           _mm256_storeu_ps(out + i + 16, _mm256_max_ps(x2, zero));
+           _mm256_storeu_ps(out + i + 24, _mm256_max_ps(x3, zero));
+       }
+       for (; i + 8 <= n; i += 8) {
+           _mm256_storeu_ps(out + i, _mm256_max_ps(_mm256_loadu_ps(in + i), zero));
+       }
+       for (; i < n; i++) out[i] = in[i] > 0.0f ? in[i] : 0.0f;
+   }
+
+   int main() {
+       const int N = 16'000'000;
+       std::vector<float> in(N), out(N);
+       for (int i = 0; i < N; i++) in[i] = (float)(i % 200) - 100.0f;
+
+       auto bench = [&](auto fn, const char* name) {
+           fn(in.data(), out.data(), N);  // warm up
+           auto start = std::chrono::high_resolution_clock::now();
+           for (int t = 0; t < 100; t++) fn(in.data(), out.data(), N);
+           auto end = std::chrono::high_resolution_clock::now();
+           double ms = std::chrono::duration<double, std::milli>(end - start).count() / 100;
+           double bw = 2.0 * N * sizeof(float) / ms / 1e6;  // read + write
+           std::cout << name << ": " << ms << " ms (" << bw << " GB/s)\n";
+       };
+
+       bench(relu_scalar,        "Scalar        ");
+       bench(relu_avx2,          "AVX2          ");
+       bench(relu_avx2_unrolled, "AVX2 unrolled ");
+       return 0;
+   }
+   #+end_src
+
+   *Rust*
+
+   #+begin_src rust
+   // task2_avx_relu.rs
+   // Compile (x86_64): rustc -O -C target-cpu=native task2_avx_relu.rs -o task2
+
+   use std::arch::x86_64::*;
+   use std::hint::black_box;
+   use std::time::Instant;
+
+   fn relu_scalar(input: &[f32], output: &mut [f32]) {
+       for (o, &x) in output.iter_mut().zip(input.iter()) {
+           *o = x.max(0.0);
+       }
+   }
+
+   #[target_feature(enable = "avx2")]
+   fn relu_avx2(input: &[f32], output: &mut [f32]) {
+       let n = input.len().min(output.len());
+       let zero = _mm256_setzero_ps();
+       let mut i = 0;
+       while i + 8 <= n {
+           unsafe {
+               let x = _mm256_loadu_ps(input.as_ptr().add(i));
+               _mm256_storeu_ps(output.as_mut_ptr().add(i), _mm256_max_ps(x, zero));
+           }
+           i += 8;
+       }
+       while i < n {
+           output[i] = input[i].max(0.0);
+           i += 1;
+       }
+   }
+
+   // Unrolled: process 32 floats per iteration (4 x 8)
+   #[target_feature(enable = "avx2")]
+   fn relu_avx2_unrolled(input: &[f32], output: &mut [f32]) {
+       let n = input.len().min(output.len());
+       let zero = _mm256_setzero_ps();
+       let mut i = 0;
+       while i + 32 <= n {
+           unsafe {
+               let ip = input.as_ptr().add(i);
+               let op = output.as_mut_ptr().add(i);
+               let x0 = _mm256_loadu_ps(ip);
+               let x1 = _mm256_loadu_ps(ip.add(8));
+               let x2 = _mm256_loadu_ps(ip.add(16));
+               let x3 = _mm256_loadu_ps(ip.add(24));
+               _mm256_storeu_ps(op,         _mm256_max_ps(x0, zero));
+               _mm256_storeu_ps(op.add(8),  _mm256_max_ps(x1, zero));
+               _mm256_storeu_ps(op.add(16), _mm256_max_ps(x2, zero));
+               _mm256_storeu_ps(op.add(24), _mm256_max_ps(x3, zero));
+           }
+           i += 32;
+       }
+       while i + 8 <= n {
+           unsafe {
+               let x = _mm256_loadu_ps(input.as_ptr().add(i));
+               _mm256_storeu_ps(output.as_mut_ptr().add(i), _mm256_max_ps(x, zero));
+           }
+           i += 8;
+       }
+       while i < n {
+           output[i] = input[i].max(0.0);
+           i += 1;
+       }
+   }
+
+   fn main() {
+       assert!(is_x86_feature_detected!("avx2"), "CPU must support AVX2");
+
+       const N: usize = 16_000_000;
+       let input: Vec<f32> = (0..N).map(|i| (i % 200) as f32 - 100.0).collect();
+       let mut output = vec![0.0f32; N];
+
+       let mut bench = |f: fn(&[f32], &mut [f32]), name: &str| {
+           f(&input, &mut output); // warm up
+           let start = Instant::now();
+           for _ in 0..100 {
+               f(black_box(&input), black_box(&mut output));
+           }
+           let ms = start.elapsed().as_secs_f64() * 1e3 / 100.0;
+           let bw = 2.0 * (N * size_of::<f32>()) as f64 / ms / 1e6; // read + write
+           println!("{name}: {ms:.3} ms ({bw:.2} GB/s)");
+       };
+
+       bench(relu_scalar,                                "Scalar        ");
+       bench(|x, y| unsafe { relu_avx2(x, y) },          "AVX2          ");
+       bench(|x, y| unsafe { relu_avx2_unrolled(x, y) }, "AVX2 unrolled ");
+   }
+   #+end_src
+
+3. Measure the effect of memory alignment. Compare aligned vs unaligned loads on large arrays.
+
+   *C++*
+
+   #+begin_src cpp
+   // task3_alignment.cpp
+   // Compile: g++ -O3 -mavx2 -o task3 task3_alignment.cpp
+
+   #include <iostream>
+   #include <chrono>
+   #include <cstdlib>
+   #include <immintrin.h>
+
+   int main() {
+       const int N = 16'000'000;
+
+       // Aligned allocation (32-byte for AVX2)
+       float* aligned = (float*)aligned_alloc(32, N * sizeof(float));
+
+       // Unaligned: offset by 4 bytes (1 float) from aligned boundary
+       float* raw = (float*)malloc((N + 1) * sizeof(float));
+       float* unaligned = raw + 1;  // guaranteed misaligned
+
+       for (int i = 0; i < N; i++) {
+           aligned[i] = 1.0f;
+           unaligned[i] = 1.0f;
+       }
+
+       auto bench = [&](float* ptr, bool use_aligned, const char* name) {
+           __m256 sum = _mm256_setzero_ps();
+           // Warm up
+           for (int i = 0; i + 8 <= N; i += 8) {
+               __m256 v = use_aligned ? _mm256_load_ps(ptr + i) : _mm256_loadu_ps(ptr + i);
+               sum = _mm256_add_ps(sum, v);
+           }
+
+           auto start = std::chrono::high_resolution_clock::now();
+           for (int t = 0; t < 100; t++) {
+               sum = _mm256_setzero_ps();
+               for (int i = 0; i + 8 <= N; i += 8) {
+                   __m256 v = use_aligned ? _mm256_load_ps(ptr + i) : _mm256_loadu_ps(ptr + i);
+                   sum = _mm256_add_ps(sum, v);
+               }
+           }
+           auto end = std::chrono::high_resolution_clock::now();
+           double ms = std::chrono::duration<double, std::milli>(end - start).count() / 100;
+           double bw = (double)N * sizeof(float) / ms / 1e6;
+           std::cout << name << ": " << ms << " ms (" << bw << " GB/s)\n";
+       };
+
+       bench(aligned,   true,  "Aligned load  ");
+       bench(unaligned, false, "Unaligned load");
+
+       free(aligned);
+       free(raw);
+       return 0;
+   }
+   #+end_src
+
+   *Rust*
+
+   #+begin_src rust
+   // task3_alignment.rs
+   // Compile (x86_64): rustc -O -C target-cpu=native task3_alignment.rs -o task3
+
+   use std::alloc::{Layout, alloc, dealloc};
+   use std::arch::x86_64::*;
+   use std::hint::black_box;
+   use std::time::Instant;
+
+   #[target_feature(enable = "avx2")]
+   unsafe fn sum_aligned(ptr: *const f32, n: usize) -> __m256 {
+       let mut sum = _mm256_setzero_ps();
+       let mut i = 0;
+       while i + 8 <= n {
+           let v = unsafe { _mm256_load_ps(ptr.add(i)) };
+           sum = _mm256_add_ps(sum, v);
+           i += 8;
+       }
+       sum
+   }
+
+   #[target_feature(enable = "avx2")]
+   unsafe fn sum_unaligned(ptr: *const f32, n: usize) -> __m256 {
+       let mut sum = _mm256_setzero_ps();
+       let mut i = 0;
+       while i + 8 <= n {
+           let v = unsafe { _mm256_loadu_ps(ptr.add(i)) };
+           sum = _mm256_add_ps(sum, v);
+           i += 8;
+       }
+       sum
+   }
+
+   fn main() {
+       assert!(is_x86_feature_detected!("avx2"), "CPU must support AVX2");
+       const N: usize = 16_000_000;
+
+       unsafe {
+           // 32-byte aligned allocation for AVX2
+           let aligned_layout = Layout::from_size_align(N * size_of::<f32>(), 32).unwrap();
+           let aligned = alloc(aligned_layout) as *mut f32;
+
+           // Unaligned: offset by 4 bytes (1 f32) from a 32-byte aligned base
+           let raw_layout = Layout::from_size_align((N + 1) * size_of::<f32>(), 32).unwrap();
+           let raw = alloc(raw_layout) as *mut f32;
+           let unaligned = raw.add(1); // guaranteed misaligned
+
+           for i in 0..N {
+               aligned.add(i).write(1.0);
+               unaligned.add(i).write(1.0);
+           }
+
+           let bench = |ptr: *const f32, f: unsafe fn(*const f32, usize) -> __m256, name: &str| {
+               black_box(f(ptr, N)); // warm up
+               let start = Instant::now();
+               for _ in 0..100 {
+                   black_box(f(black_box(ptr), N));
+               }
+               let ms = start.elapsed().as_secs_f64() * 1e3 / 100.0;
+               let bw = (N * size_of::<f32>()) as f64 / ms / 1e6;
+               println!("{name}: {ms:.3} ms ({bw:.2} GB/s)");
+           };
+
+           bench(aligned,   sum_aligned,   "Aligned load  ");
+           bench(unaligned, sum_unaligned, "Unaligned load");
+
+           dealloc(aligned as *mut u8, aligned_layout);
+           dealloc(raw as *mut u8, raw_layout);
+       }
+   }
+   #+end_src

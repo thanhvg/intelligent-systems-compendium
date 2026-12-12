@@ -1,0 +1,855 @@
+* Gradient Machine Learning
+:PROPERTIES:
+:CUSTOM_ID: gradient-machine-learning
+:END:
+/Gradient-based learning optimises model parameters by iteratively following the slope of a loss surface. This file covers linear regression, logistic regression, softmax classification, gradient descent variants, regularisation (L1/L2), and the bias-variance tradeoff/
+
+- The classical methods in file 01 use clever heuristics or closed-form solutions. This file covers algorithms that learn by following gradients, taking small steps downhill on a loss surface until they find good parameters. Gradient-based learning is the engine behind everything from linear regression to the largest neural networks.
+
+- *Linear regression* is the simplest gradient-based model, and it also has a closed-form solution, which makes it a perfect starting point. The model is a line (or hyperplane in higher dimensions):
+
+\[\hat{y} = w \cdot x + b = \sum_{i=1}^{d} w_i x_i + b\]
+
+- In matrix notation (from chapter 02), if we stack all training inputs as rows of a matrix \(X\) and absorb the bias into \(w\) by appending a column of ones, this becomes \(\hat{y} = Xw\).
+
+- The goal is to minimise the *mean squared error (MSE)*, the average squared difference between predictions and actual values:
+
+\[\mathcal{L}(w) = \frac{1}{n} \sum_{i=1}^{n} (y_i - \hat{y}_i)^2 = \frac{1}{n} \|y - Xw\|^2\]
+
+- Why squared error? It has a probabilistic justification: if you assume the targets are generated as \(y = Xw + \epsilon\) where \(\epsilon \sim \mathcal{N}(0, \sigma^2)\), then maximising the Gaussian likelihood of the data (chapter 05) is equivalent to minimising MSE. Squared error also penalises large mistakes more than small ones, which is often desirable.
+
+[[../images/linear_regression_fit.svg]]
+
+- Because MSE is a quadratic function of \(w\), it has a unique global minimum that we can find analytically. Taking the derivative, setting it to zero, and solving gives the *normal equation*:
+
+\[w^{*} = (X^T X)^{-1} X^T y\]
+
+- This directly uses the matrix inverse from chapter 02. The expression \(X^T X\) is a \(d \times d\) matrix (where \(d\) is the number of features), and \(X^T y\) is a \(d\)-dimensional vector. The normal equation gives the exact optimal weights in one shot.
+
+- When does the normal equation fail? When \(X^T X\) is singular (not invertible), which happens if features are linearly dependent or if you have more features than samples (\(d > n\)). In these cases you need regularisation (covered later) or gradient descent.
+
+- *Logistic regression* adapts the linear model for binary classification. Instead of predicting a continuous value, we want a probability between 0 and 1. The *sigmoid function* squashes any real number into this range:
+
+\[\sigma(z) = \frac{1}{1 + e^{-z}}\]
+
+- The model computes \(z = w \cdot x + b\) (a linear score, just like linear regression) and then passes it through the sigmoid: \(\hat{y} = \sigma(w \cdot x + b)\). The output \(\hat{y}\) is interpreted as \(P(y = 1 \mid x)\).
+
+[[../images/sigmoid_logistic.svg]]
+
+- The sigmoid has nice properties: \(\sigma(0) = 0.5\), \(\sigma(z) \to 1\) as \(z \to \infty\), \(\sigma(z) \to 0\) as \(z \to -\infty\), and its derivative has the elegant form \(\sigma'(z) = \sigma(z)(1 - \sigma(z))\).
+
+- The loss function for logistic regression is *binary cross-entropy (BCE)*, which comes directly from the Bernoulli likelihood (chapter 05):
+
+\[\mathcal{L} = -\frac{1}{n} \sum_{i=1}^{n} \left[ y_i \log(\hat{y}_i) + (1 - y_i) \log(1 - \hat{y}_i) \right]\]
+
+- When the true label is 1, only the first term is active and it penalises low predictions. When the true label is 0, only the second term is active and it penalises high predictions. The logarithm makes the penalty extremely steep for confident wrong predictions: predicting 0.01 when the true label is 1 costs much more than predicting 0.4.
+
+- Unlike MSE for linear regression, there is no closed-form solution for the BCE-minimising weights. We need an iterative approach: *gradient descent*.
+
+- The intuition behind gradient descent is simple: imagine you are standing on a hilly landscape (the loss surface) in fog. You cannot see the global minimum, but you can feel the slope under your feet. You take a step downhill, feel the slope again, and repeat. Eventually you reach a valley.
+
+\[w \leftarrow w - \eta \frac{\partial \mathcal{L}}{\partial w}\]
+
+- The learning rate \(\eta\) controls your step size. Too large and you overshoot valleys, bouncing around without converging. Too small and you inch along painfully slowly, possibly getting stuck in a local minimum.
+
+[[../images/gradient_descent_landscape.svg]]
+
+- The gradient \(\frac{\partial \mathcal{L}}{\partial w}\) is a vector pointing in the direction of steepest ascent. We subtract it because we want to go downhill. This is the chain rule from chapter 03 applied to the loss function.
+
+- *Batch gradient descent* computes the gradient using the entire training set at every step. This gives an exact gradient but is expensive when \(n\) is large.
+
+- *Stochastic gradient descent (SGD)* uses a single random example per step. The gradient is noisy (it estimates the true gradient from one sample) but each step is extremely fast. The noise can actually help escape shallow local minima.
+
+- *Mini-batch gradient descent* splits the difference: use a batch of \(B\) examples (typically 32, 64, or 256) per step. This balances computational efficiency (vectorised operations on the batch) with gradient quality. Almost all deep learning uses mini-batch SGD.
+
+- *Backpropagation* is how we actually compute gradients in models with many parameters, like neural networks. It is the chain rule from chapter 03 applied systematically through a computational graph.
+
+- Any model can be represented as a directed acyclic graph of operations: inputs flow in, get multiplied by weights, added together, passed through nonlinear functions, and eventually produce a loss value. The *forward pass* computes the output (and loss) by flowing data through this graph from input to output.
+
+- The *backward pass* (backpropagation) flows gradients in reverse. Starting from the loss, you compute how the loss changes with respect to each intermediate value, using the chain rule at every node. If \(L\) depends on \(z\) which depends on \(w\), then:
+
+\[\frac{\partial L}{\partial w} = \frac{\partial L}{\partial z} \cdot \frac{\partial z}{\partial w}\]
+
+- Each node only needs to know its own local derivative and the gradient flowing in from above. This makes backpropagation modular and efficient: the cost is roughly twice the forward pass (one pass forward, one backward).
+
+- Vanilla SGD has a problem: it oscillates in directions with steep curvature while making slow progress in flat directions. *Optimisers* improve on this by adapting the step based on gradient history.
+
+- *SGD with momentum* keeps a running average of past gradients (an exponential moving average, from chapter 04). This smooths out oscillations and accelerates progress along consistent directions:
+
+\[v_t = \beta v_{t-1} + (1 - \beta) \nabla \mathcal{L}\] \[w \leftarrow w - \eta \, v_t\]
+
+- Think of a ball rolling downhill: momentum lets it build up speed in a consistent direction and dampens the side-to-side jitter. The typical value is \(\beta = 0.9\).
+
+- *Nesterov Accelerated Gradient (NAG)* is a small but clever tweak: instead of computing the gradient at the current position, compute it at the "look-ahead" position \(w - \eta \beta v_{t-1}\). This corrective step reduces overshooting:
+
+\[v_t = \beta \, v_{t-1} + \nabla \mathcal{L}(w - \eta \beta \, v_{t-1})\] \[w \leftarrow w - \eta \, v_t\]
+
+- *Adagrad* adapts the learning rate per parameter. Parameters that receive large gradients get smaller learning rates, and vice versa. It accumulates the squared gradients:
+
+\[G_t = G_{t-1} + g_t^2, \quad w \leftarrow w - \frac{\eta}{\sqrt{G_t + \epsilon}} g_t\]
+
+- The problem: \(G_t\) only grows, so the effective learning rate monotonically decreases and eventually becomes too small to learn anything.
+
+- *RMSprop* fixes this by using an exponential moving average of squared gradients instead of a sum, so recent gradients matter more than ancient ones:
+
+\[s_t = \beta \, s_{t-1} + (1 - \beta) g_t^2, \quad w \leftarrow w - \frac{\eta}{\sqrt{s_t + \epsilon}} g_t\]
+
+- *Adam* (Adaptive Moment Estimation) combines momentum and RMSprop. It maintains both a first-moment estimate (mean of gradients, like momentum) and a second-moment estimate (mean of squared gradients, like RMSprop):
+
+\[m_t = \beta_1 m_{t-1} + (1 - \beta_1) g_t\] \[v_t = \beta_2 v_{t-1} + (1 - \beta_2) g_t^2\]
+
+- Since \(m_t\) and \(v_t\) are initialised at zero, they are biased toward zero in early steps. Bias correction fixes this:
+
+\[\hat{m}_t = \frac{m_t}{1 - \beta_1^t}, \quad \hat{v}_t = \frac{v_t}{1 - \beta_2^t}\]
+
+\[w \leftarrow w - \frac{\eta}{\sqrt{\hat{v}_t} + \epsilon} \hat{m}_t\]
+
+[[../images/optimizer_trajectories.svg]]
+
+- Default hyperparameters (\(\beta_1 = 0.9\), \(\beta_2 = 0.999\), \(\epsilon = 10^{-8}\)) work well across a wide range of problems, which is why Adam is the default optimiser in most deep learning work.
+
+- *AdamW* decouples weight decay from the gradient update. Standard L2 regularisation and weight decay are equivalent for SGD but not for Adam. AdamW applies weight decay directly to the parameters rather than adding \(\lambda w\) to the gradient. This gives better generalisation and is now the standard in transformer training:
+
+\[w \leftarrow w - \eta \left( \frac{\hat{m}_t}{\sqrt{\hat{v}_t} + \epsilon} + \lambda \, w \right)\]
+
+- *LION* (EvoLved Sign Momentum) is a newer optimiser discovered through program search. It uses only the sign of the momentum update (not the magnitude), which makes each update uniform in scale. LION uses less memory than Adam (no second-moment buffer) and can match or beat Adam on many tasks:
+
+\[w \leftarrow w - \eta \cdot \text{sign}(\beta_1 \, m_{t-1} + (1 - \beta_1) \, g_t)\] \[m_t = \beta_2 \, m_{t-1} + (1 - \beta_2) \, g_t\]
+
+- *Muon* (MomentUm Orthogonalised by Newton-Schulz, introduced by Keller Jordan et al., 2024) applies Nesterov momentum to 2D hidden weight matrices and then orthogonalises the resulting update matrix via a short Newton-Schulz iteration. Standard momentum updates for weight matrices often have a heavily skewed singular-value spectrum, so a handful of dominant directions drown out the rest and create poor conditioning. Orthogonalising the update approximates its polar factor, pulling all non-zero singular values toward 1 so every orthogonal direction in weight space receives an equal-sized step. Because this removes the need for a per-parameter second-moment buffer (\(v_t\)), Muon uses roughly half the optimiser memory of AdamW while often reaching the same validation loss in fewer steps on transformer attention and MLP matrices (embedding tables, scalar parameters, and output heads typically remain on AdamW).
+
+\[G_t = \text{NesterovMomentum}(\nabla \mathcal{L})\] \[U_t = \text{NewtonSchulz}(G_t) \approx G_t (G_t^T G_t)^{-1/2}\] \[W \leftarrow W - \eta \, U_t\]
+
+- Rather than paying for a full SVD or running a slow cubic iteration, Muon normalises the update by its Frobenius norm (\(X_0 = G_t / \|G_t\|_F\)) and runs just 5 steps of a quintic Newton-Schulz polynomial, \(X_{k+1} = a X_k + b (X_k X_k^T) X_k + c (X_k X_k^T)^2 X_k\), with tuned coefficients \((a, b, c) = (3.4445, -4.7750, 2.0315)\) that converge quickly even in bfloat16 precision.
+
+[[../images/optimizer_muon.svg]]
+
+[[../images/optimizer_memory.svg]]
+
+- Beyond MSE and BCE, several other *loss functions* are commonly used.
+
+- *Mean Absolute Error (MAE)*, or L1 loss, takes the average of absolute differences: \(\frac{1}{n}\sum|y_i - \hat{y}_i|\). It is more robust to outliers than MSE because it does not square large errors.
+
+- *Huber loss* combines the best of both: it behaves like MSE for small errors (smooth, easy to optimise) and like MAE for large errors (robust to outliers). It has a threshold \(\delta\) that controls the transition.
+
+- *Categorical cross-entropy (CCE)* generalises BCE to multiple classes. If \(\hat{y}_k\) is the predicted probability for class \(k\) and the true class is \(c\):
+
+\[\mathcal{L} = -\log(\hat{y}_c)\]
+
+- This is just the negative log-probability of the correct class. Minimising cross-entropy is equivalent to maximising the likelihood, which connects back to the information theory in chapter 05: cross-entropy measures how many extra bits you need when using your predicted distribution instead of the true distribution.
+
+- *Hinge loss* is used by SVMs: \(\mathcal{L} = \max(0, 1 - y \cdot f(x))\). It only penalises predictions that are on the wrong side of the margin or within the margin. Once a point is correctly classified with sufficient confidence, the loss is zero.
+
+- *Regularisation* prevents overfitting by adding a penalty for complex models. The regularised loss is:
+
+\[\mathcal{L}_{\text{reg}} = \mathcal{L}_{\text{data}} + \lambda \, R(w)\]
+
+- *L2 regularisation* (Ridge, weight decay) penalises the sum of squared weights: \(R(w) = \|w\|^2 = \sum w_i^2\). It discourages any single weight from becoming too large, effectively shrinking all weights toward zero but rarely making them exactly zero.
+
+- *L1 regularisation* (Lasso) penalises the sum of absolute weights: \(R(w) = \|w\|_1 = \sum |w_i|\). It encourages sparsity, driving many weights to exactly zero, which performs automatic feature selection.
+
+- *Elastic Net* combines both: \(R(w) = \alpha \|w\|_1 + (1 - \alpha) \|w\|^2\), blending sparsity and shrinkage.
+
+- There is a beautiful Bayesian interpretation (from chapter 05). L2 regularisation is equivalent to placing a Gaussian prior on the weights and finding the MAP estimate. L1 regularisation corresponds to a Laplace prior. The regularisation strength \(\lambda\) controls how much you trust the prior relative to the data.
+
+- *Evaluation metrics* tell you whether your model is actually working. For regression, MSE and MAE are standard. For classification, things are more nuanced.
+
+- A *confusion matrix* is a table of four counts for binary classification:
+
+  - True Positive (TP): predicted positive, actually positive
+  - False Positive (FP): predicted positive, actually negative
+  - True Negative (TN): predicted negative, actually negative
+  - False Negative (FN): predicted negative, actually positive
+
+- *Accuracy* = \(\frac{TP + TN}{TP + TN + FP + FN}\) can be misleading when classes are imbalanced. If 99% of emails are not spam, a model that always predicts "not spam" has 99% accuracy but is useless.
+
+- *Precision* = \(\frac{TP}{TP + FP}\) answers: of all predicted positives, how many are actually positive? High precision means few false alarms.
+
+- *Recall* (sensitivity) = \(\frac{TP}{TP + FN}\) answers: of all actual positives, how many did you catch? High recall means few missed cases.
+
+- *F1 score* = \(\frac{2 \cdot \text{precision} \cdot \text{recall}}{\text{precision} + \text{recall}}\) is the harmonic mean of precision and recall, balancing both.
+
+- The *ROC curve* plots the true positive rate (recall) against the false positive rate (\(\frac{FP}{FP + TN}\)) as you vary the classification threshold from 0 to 1. A perfect classifier hugs the top-left corner. The *AUC* (area under the ROC curve) summarises performance in a single number: 1.0 is perfect, 0.5 is random guessing.
+
+- *Cross-validation* provides a more reliable estimate of generalisation performance. In \(k\)-fold cross-validation, you split the data into \(k\) folds, train on \(k-1\) of them, test on the remaining fold, and rotate. The average test performance across all \(k\) folds is your estimate. This uses all data for both training and testing (just never at the same time), which is especially valuable when data is scarce.
+
+- The *bias-variance tradeoff* (from chapter 04) is the fundamental tension in ML. A model's expected error decomposes into:
+
+\[\text{Error} = \text{Bias}^2 + \text{Variance} + \text{Irreducible Noise}\]
+
+- *Bias* is systematic error from wrong assumptions (e.g., fitting a line to curved data). *Variance* is sensitivity to training data fluctuations (e.g., a degree-20 polynomial fitting noise). Simple models have high bias and low variance; complex models have low bias and high variance. The sweet spot minimises total error.
+
+- *Learning rate scheduling* adjusts \(\eta\) during training. Common strategies:
+
+  - Step decay: multiply \(\eta\) by a factor (e.g., 0.1) every \(N\) epochs
+  - Cosine annealing: smoothly decrease \(\eta\) following a cosine curve from the initial value to near zero
+  - Warmup: start with a very small \(\eta\) and linearly increase it for the first few thousand steps, then decay. This prevents large initial gradients from destabilising training
+  - 1cycle: one cosine cycle up then down, which can give faster convergence
+  - *Warmup-Stable-Decay (WSD)*, popularised for large language model pre-training by Hu et al. (2024) in MiniCPM, splits training into a short linear warmup, a long flat plateau at the peak learning rate, and a brisk final decay phase (typically the last 10% to 20% of steps). Unlike cosine annealing, which locks you into a fixed total step count from day one, WSD lets you keep training along the stable plateau and branch off into a short decay whenever you want to produce a final checkpoint, often yielding a sharp validation-loss drop that matches or beats cosine schedules.
+
+- *Hyperparameter tuning* is the process of finding good values for learning rate, batch size, regularisation strength, and other settings that are not learned by gradient descent. Common approaches:
+
+  - Grid search: try every combination on a predefined grid (exhaustive but expensive)
+  - Random search: sample combinations randomly, which is often more efficient because not all hyperparameters matter equally
+  - Bayesian optimisation: build a model of the objective function and intelligently choose the next hyperparameters to try
+  - *ASHA* (Asynchronous Successive Halving Algorithm): runs many trials in parallel with small budgets, then promotes the most promising ones to larger budgets while killing the rest early. It combines the efficiency of early stopping with massive parallelism --- instead of running 100 full training runs, start all 100 cheaply, keep the top quarter at each rung, and only a handful run to completion. This is the backbone of modern large-scale tuning frameworks like Ray Tune.
+
+- *Schedule-Free AdamW* (Defazio et al., 2024, /The Road Less Scheduled/) removes the need to pick a decay schedule at all by unifying learning-rate scheduling with iterate averaging. Instead of annealing \(\eta\) on a fixed horizon, it maintains a fast exploratory sequence \(z_t\) updated with AdamW steps, an averaged evaluation sequence \(x_t\) that converges smoothly to the optimum, and an interpolated point \(y_t = (1 - \beta) z_t + \beta x_t\) where gradients are computed. You simply supply a constant base learning rate (plus standard warmup) and evaluate on \(x_t\), matching or beating tuned cosine schedules across many benchmarks without specifying a stopping step in advance.
+
+** Coding Tasks (use CoLab or notebook)
+:PROPERTIES:
+:CUSTOM_ID: coding-tasks-use-colab-or-notebook
+:END:
+1. Implement linear regression with both the normal equation and gradient descent. Compare the solutions and plot the convergence of the GD loss over iterations.
+
+   *PyTorch*
+
+   #+begin_src python
+   import torch
+   import matplotlib.pyplot as plt
+
+   # Generate synthetic data: y = 3x + 2 + noise
+   torch.manual_seed(42)
+   n = 100
+   X = torch.empty(n, 1).uniform_(0.0, 10.0)
+   y = 3 * X[:, 0] + 2 + torch.randn(n) * 1.5
+
+   # Add bias column
+   X_b = torch.column_stack([X, torch.ones(n)])
+
+   # Normal equation
+   w_exact = torch.linalg.solve(X_b.T @ X_b, X_b.T @ y)
+   print(f"Normal equation: w={w_exact[0]:.4f}, b={w_exact[1]:.4f}")
+
+   # Gradient descent
+   w_gd = torch.zeros(2, requires_grad=True)
+   lr = 0.005
+   losses = []
+   for _ in range(500):
+       loss = torch.mean((X_b @ w_gd - y) ** 2)
+       losses.append(loss.item())
+       loss.backward()
+       with torch.no_grad():
+           w_gd -= lr * w_gd.grad
+           w_gd.grad.zero_()
+
+   print(f"Gradient descent: w={w_gd[0]:.4f}, b={w_gd[1]:.4f}")
+
+   fig, axes = plt.subplots(1, 2, figsize=(12, 4))
+   axes[0].scatter(X[:, 0].numpy(), y.numpy(), s=15, alpha=0.5, color="#3498db")
+   axes[0].plot(
+       [0, 10],
+       [w_exact[1].item(), (w_exact[0] * 10 + w_exact[1]).item()],
+       color="#e74c3c",
+       linewidth=2,
+   )
+   axes[0].set_title("Linear Regression Fit")
+   axes[0].set_xlabel("x"); axes[0].set_ylabel("y")
+
+   axes[1].plot(losses, color="#27ae60", linewidth=1.5)
+   axes[1].set_title("GD Loss Convergence")
+   axes[1].set_xlabel("Step"); axes[1].set_ylabel("MSE")
+   axes[1].set_yscale("log")
+   plt.tight_layout()
+   plt.show()
+   #+end_src
+
+   *JAX*
+
+   #+begin_src python
+   import jax
+   import jax.numpy as jnp
+   import matplotlib.pyplot as plt
+
+   # Generate synthetic data: y = 3x + 2 + noise
+   key = jax.random.PRNGKey(42)
+   n = 100
+   X = jax.random.uniform(key, (n, 1), minval=0, maxval=10)
+   y = 3 * X[:, 0] + 2 + jax.random.normal(key, (n,)) * 1.5
+
+   # Add bias column
+   X_b = jnp.column_stack([X, jnp.ones(n)])
+
+   # Normal equation
+   w_exact = jnp.linalg.solve(X_b.T @ X_b, X_b.T @ y)
+   print(f"Normal equation: w={w_exact[0]:.4f}, b={w_exact[1]:.4f}")
+
+   # Gradient descent
+   w_gd = jnp.zeros(2)
+   lr = 0.005
+   losses = []
+   for step in range(500):
+       pred = X_b @ w_gd
+       error = pred - y
+       loss = jnp.mean(error ** 2)
+       losses.append(float(loss))
+       grad = (2 / n) * X_b.T @ error
+       w_gd = w_gd - lr * grad
+
+   print(f"Gradient descent: w={w_gd[0]:.4f}, b={w_gd[1]:.4f}")
+
+   fig, axes = plt.subplots(1, 2, figsize=(12, 4))
+   axes[0].scatter(X[:, 0], y, s=15, alpha=0.5, color='#3498db')
+   axes[0].plot([0, 10], [w_exact[1], w_exact[0]*10 + w_exact[1]], color='#e74c3c', linewidth=2)
+   axes[0].set_title("Linear Regression Fit")
+   axes[0].set_xlabel("x"); axes[0].set_ylabel("y")
+
+   axes[1].plot(losses, color='#27ae60', linewidth=1.5)
+   axes[1].set_title("GD Loss Convergence")
+   axes[1].set_xlabel("Step"); axes[1].set_ylabel("MSE")
+   axes[1].set_yscale('log')
+   plt.tight_layout()
+   plt.show()
+   #+end_src
+
+   *Jacobi (Rust)*
+
+   #+begin_src rust
+   use jacobi::io::plot::Figure;
+   use jacobi::prelude::*;
+
+   fn main() -> Result<()> {
+       manual_seed(42);
+       let n = 100usize;
+       let x = Tensor::rand_uniform(&[n], 0.0, 10.0);
+       let y = 3.0 * &x + 2.0 + Tensor::randn(&[n]) * 1.5;
+
+       // Design matrix with bias column
+       let x_b = Tensor::stack(&[&x, &Tensor::ones(&[n])], 1);
+
+       // Normal equation
+       let w_exact = x_b.transpose().matmul(&x_b).solve(&x_b.transpose().matmul(&y));
+       let we = w_exact.to_vec_f32()?;
+       println!("Normal equation: w={:.4}, b={:.4}", we[0], we[1]);
+
+       // Gradient descent compiled to a single XLA scan loop
+       let (x_gd, y_gd) = (x_b.clone(), y.clone());
+       let train = jit(move |(w0, opt0): (Tensor, Sgd<Tensor>)| {
+           let ((w, _), losses) = scan(&Tensor::zeros(&[500]), (w0, opt0), |(mut w, mut opt), _| {
+               let (loss, g) = value_and_grad(|p| nn::mse_loss(&x_gd.matmul(&p), &y_gd), &w);
+               opt.step(&mut w, &g);
+               ((w, opt), loss)
+           });
+           (w, losses)
+       });
+
+       let w0 = Tensor::zeros(&[2]);
+       let opt0 = Sgd::new(&w0, 0.005);
+       let (w_gd, loss_t) = train.call((w0, opt0))?;
+       let wg = w_gd.to_vec_f32()?;
+       println!("Gradient descent: w={:.4}, b={:.4}", wg[0], wg[1]);
+
+       let xs = Tensor::from_f32(&[0.0, 10.0], &[2]);
+       let ys = Tensor::from_f32(&[we[1], we[0] * 10.0 + we[1]], &[2]);
+       Figure::new()
+           .title("Linear Regression Fit")
+           .xlabel("x")
+           .ylabel("y")
+           .scatter(&x, &y, Some("Data"))?
+           .plot(&xs, &ys, Some("Normal eq fit"))?
+           .save_svg("linear_regression_fit.svg")?;
+
+       let steps = Tensor::arange(0.0, 500.0, 1.0);
+       Figure::new()
+           .title("GD Loss Convergence")
+           .xlabel("Step")
+           .ylabel("MSE")
+           .plot(&steps, &loss_t, Some("MSE"))?
+           .save_svg("linear_regression_loss.svg")?;
+       Ok(())
+   }
+   #+end_src
+
+2. Implement logistic regression from scratch with gradient descent. Train on a 2D dataset and visualise the learned decision boundary.
+
+   *PyTorch*
+
+   #+begin_src python
+   import torch
+   import torch.nn.functional as F
+   import matplotlib.pyplot as plt
+   from sklearn.datasets import make_moons
+
+   # Generate data
+   X_np, y_np = make_moons(n_samples=300, noise=0.2, random_state=42)
+   X = torch.tensor(X_np, dtype=torch.float32)
+   y = torch.tensor(y_np, dtype=torch.float32)
+
+   # Add bias column
+   X_b = torch.column_stack([X, torch.ones(len(X))])
+   w = torch.zeros(3, requires_grad=True)
+   opt = torch.optim.SGD([w], lr=0.5)
+   losses = []
+
+   for _ in range(2000):
+       opt.zero_grad()
+       logits = X_b @ w
+       loss = F.binary_cross_entropy_with_logits(logits, y)
+       losses.append(loss.item())
+       loss.backward()
+       opt.step()
+
+   # Decision boundary
+   with torch.no_grad():
+       xx, yy = torch.meshgrid(
+           torch.linspace(-2, 3, 200),
+           torch.linspace(-1.5, 2, 200),
+           indexing="xy",
+       )
+       grid = torch.column_stack([xx.ravel(), yy.ravel(), torch.ones(xx.numel())])
+       zz = torch.sigmoid(grid @ w).reshape(xx.shape)
+
+   plt.figure(figsize=(8, 6))
+   plt.contourf(xx.numpy(), yy.numpy(), zz.numpy(), levels=[0, 0.5, 1], alpha=0.3, colors=["#e74c3c", "#3498db"])
+   plt.contour(xx.numpy(), yy.numpy(), zz.numpy(), levels=[0.5], colors="#9b59b6", linewidths=2)
+   plt.scatter(X[y == 0, 0].numpy(), X[y == 0, 1].numpy(), c="#e74c3c", s=15, label="Class 0")
+   plt.scatter(X[y == 1, 0].numpy(), X[y == 1, 1].numpy(), c="#3498db", s=15, label="Class 1")
+   plt.title("Logistic Regression Decision Boundary")
+   plt.legend()
+   plt.grid(alpha=0.3)
+   plt.show()
+   #+end_src
+
+   *JAX*
+
+   #+begin_src python
+   import jax
+   import jax.numpy as jnp
+   import matplotlib.pyplot as plt
+   from sklearn.datasets import make_moons
+
+   # Generate data
+   X, y = make_moons(n_samples=300, noise=0.2, random_state=42)
+   X, y = jnp.array(X), jnp.array(y, dtype=jnp.float32)
+
+   def sigmoid(z):
+       return 1 / (1 + jnp.exp(-z))
+
+   # Add bias column
+   X_b = jnp.column_stack([X, jnp.ones(len(X))])
+   w = jnp.zeros(3)
+   lr = 0.5
+   losses = []
+
+   for step in range(2000):
+       z = X_b @ w
+       pred = sigmoid(z)
+       # BCE loss
+       loss = -jnp.mean(y * jnp.log(pred + 1e-8) + (1 - y) * jnp.log(1 - pred + 1e-8))
+       losses.append(float(loss))
+       # Gradient
+       grad = X_b.T @ (pred - y) / len(y)
+       w = w - lr * grad
+
+   # Decision boundary
+   xx, yy = jnp.meshgrid(jnp.linspace(-2, 3, 200), jnp.linspace(-1.5, 2, 200))
+   grid = jnp.column_stack([xx.ravel(), yy.ravel(), jnp.ones(xx.size)])
+   zz = sigmoid(grid @ w).reshape(xx.shape)
+
+   plt.figure(figsize=(8, 6))
+   plt.contourf(xx, yy, zz, levels=[0, 0.5, 1], alpha=0.3, colors=['#e74c3c', '#3498db'])
+   plt.contour(xx, yy, zz, levels=[0.5], colors='#9b59b6', linewidths=2)
+   plt.scatter(X[y==0, 0], X[y==0, 1], c='#e74c3c', s=15, label='Class 0')
+   plt.scatter(X[y==1, 0], X[y==1, 1], c='#3498db', s=15, label='Class 1')
+   plt.title("Logistic Regression Decision Boundary")
+   plt.legend()
+   plt.grid(alpha=0.3)
+   plt.show()
+   #+end_src
+
+   *Jacobi (Rust)*
+
+   #+begin_src rust
+   use jacobi::io::plot::Figure;
+   use jacobi::prelude::*;
+
+   fn make_moons(n_half: usize, noise: f64) -> (Tensor, Tensor) {
+       let t = Tensor::linspace(0.0, std::f64::consts::PI, n_half);
+       let x0 = Tensor::stack(&[&t.cos(), &t.sin()], 1);
+       let x1 = Tensor::stack(&[&(1.0 - t.cos()), &(0.5 - t.sin())], 1);
+       let x = Tensor::concat(&[&x0, &x1], 0) + Tensor::randn(&[2 * n_half, 2]) * noise;
+       let y = Tensor::concat(&[&Tensor::zeros(&[n_half]), &Tensor::ones(&[n_half])], 0);
+       (x, y)
+   }
+
+   fn main() -> Result<()> {
+       manual_seed(42);
+       let (x, y) = make_moons(150, 0.2);
+       let x_b = Tensor::concat(&[&x, &Tensor::ones(&[300, 1])], 1);
+
+       let w0 = Tensor::zeros(&[3]);
+       let opt0 = Sgd::new(&w0, 0.5);
+       let (x_train, y_train) = (x_b.clone(), y.clone());
+
+       let train = jit(move |(w0, opt0): (Tensor, Sgd<Tensor>)| {
+           let (w, _) = for_loop(2000, (w0, opt0), |_, (mut w, mut opt)| {
+               let g = grad(|p| nn::bce_with_logits(&x_train.matmul(&p), &y_train), &w);
+               opt.step(&mut w, &g);
+               (w, opt)
+           });
+           let loss = nn::bce_with_logits(&x_train.matmul(&w), &y_train);
+           (w, loss)
+       });
+
+       let (w, last_loss) = train.call((w0, opt0))?;
+       let probs = x_b.matmul(&w).sigmoid();
+       let acc = probs.gt_scalar(0.5).eq_tensor(&y.gt_scalar(0.5)).to_f32().mean().item()?;
+       println!("Final BCE loss: {:.4}, Accuracy: {:.2}%", last_loss.item()?, acc * 100.0);
+
+       // Plot the two moons and learned linear decision line w0*x + w1*y + w2 = 0
+       let wv = w.to_vec_f32()?;
+       let line_x = Tensor::linspace(-1.5, 2.5, 50);
+       let line_y = (&line_x * (-wv[0] as f64) - wv[2] as f64) / wv[1] as f64;
+       let c0 = x.slice_axis(0, 0, 150);
+       let c1 = x.slice_axis(0, 150, 300);
+
+       Figure::new()
+           .title("Logistic Regression Decision Boundary")
+           .xlabel("x1")
+           .ylabel("x2")
+           .scatter(&c0.slice_axis(1, 0, 1).squeeze(1), &c0.slice_axis(1, 1, 2).squeeze(1), Some("Class 0"))?
+           .scatter(&c1.slice_axis(1, 0, 1).squeeze(1), &c1.slice_axis(1, 1, 2).squeeze(1), Some("Class 1"))?
+           .plot(&line_x, &line_y, Some("Boundary (p=0.5)"))?
+           .save_svg("logistic_regression.svg")?;
+       Ok(())
+   }
+   #+end_src
+
+3. Compare optimiser trajectories on a 2D quadratic surface. Run SGD, SGD+Momentum, and Adam from the same starting point and plot their paths.
+
+   *PyTorch*
+
+   #+begin_src python
+   import torch
+   import matplotlib.pyplot as plt
+
+   # Elongated quadratic: L(w1, w2) = 0.5*w1^2 + 10*w2^2
+   def loss_fn(w):
+       return 0.5 * w[0] ** 2 + 10.0 * w[1] ** 2
+
+   def run_optimizer(w0, opt_cls, steps=80, **kwargs):
+       w = w0.clone().detach().requires_grad_(True)
+       opt = opt_cls([w], **kwargs)
+       path = [w.detach().clone()]
+       for _ in range(steps):
+           opt.zero_grad()
+           loss = loss_fn(w)
+           loss.backward()
+           opt.step()
+           path.append(w.detach().clone())
+       return torch.stack(path)
+
+   w0 = torch.tensor([8.0, 3.0])
+   sgd_path = run_optimizer(w0, torch.optim.SGD, lr=0.05)
+   mom_path = run_optimizer(w0, torch.optim.SGD, lr=0.05, momentum=0.9)
+   adam_path = run_optimizer(w0, torch.optim.Adam, lr=0.05)
+
+   # Plot
+   fig, ax = plt.subplots(figsize=(8, 6))
+   w1 = torch.linspace(-10, 10, 100)
+   w2 = torch.linspace(-4, 4, 100)
+   W1, W2 = torch.meshgrid(w1, w2, indexing="xy")
+   L = 0.5 * W1**2 + 10 * W2**2
+   ax.contour(W1.numpy(), W2.numpy(), L.numpy(), levels=20, cmap="Greys", alpha=0.4)
+   ax.plot(sgd_path[:, 0].numpy(), sgd_path[:, 1].numpy(), "o-", color="#3498db", markersize=2, linewidth=1, label="SGD")
+   ax.plot(mom_path[:, 0].numpy(), mom_path[:, 1].numpy(), "o-", color="#27ae60", markersize=2, linewidth=1, label="Momentum")
+   ax.plot(adam_path[:, 0].numpy(), adam_path[:, 1].numpy(), "o-", color="#e74c3c", markersize=2, linewidth=1, label="Adam")
+   ax.plot(0, 0, "k*", markersize=15, label="Minimum")
+   ax.set_xlabel("w₁"); ax.set_ylabel("w₂")
+   ax.set_title("Optimizer Trajectories on Elongated Quadratic")
+   ax.legend()
+   plt.grid(alpha=0.3)
+   plt.show()
+   #+end_src
+
+   *JAX*
+
+   #+begin_src python
+   import jax
+   import jax.numpy as jnp
+   import matplotlib.pyplot as plt
+
+   # Elongated quadratic: L(w1, w2) = 0.5*w1^2 + 10*w2^2
+   def loss_fn(w):
+       return 0.5 * w[0]**2 + 10 * w[1]**2
+
+   grad_fn = jax.grad(loss_fn)
+
+   def run_sgd(w0, lr=0.05, steps=80):
+       w = w0.copy()
+       path = [w.copy()]
+       for _ in range(steps):
+           g = grad_fn(w)
+           w = w - lr * g
+           path.append(w.copy())
+       return jnp.stack(path)
+
+   def run_momentum(w0, lr=0.05, beta=0.9, steps=80):
+       w, v = w0.copy(), jnp.zeros(2)
+       path = [w.copy()]
+       for _ in range(steps):
+           g = grad_fn(w)
+           v = beta * v + (1 - beta) * g
+           w = w - lr * v
+           path.append(w.copy())
+       return jnp.stack(path)
+
+   def run_adam(w0, lr=0.05, b1=0.9, b2=0.999, eps=1e-8, steps=80):
+       w, m, v = w0.copy(), jnp.zeros(2), jnp.zeros(2)
+       path = [w.copy()]
+       for t in range(1, steps + 1):
+           g = grad_fn(w)
+           m = b1 * m + (1 - b1) * g
+           v = b2 * v + (1 - b2) * g**2
+           m_hat = m / (1 - b1**t)
+           v_hat = v / (1 - b2**t)
+           w = w - lr * m_hat / (jnp.sqrt(v_hat) + eps)
+           path.append(w.copy())
+       return jnp.stack(path)
+
+   w0 = jnp.array([8.0, 3.0])
+   sgd_path = run_sgd(w0)
+   mom_path = run_momentum(w0)
+   adam_path = run_adam(w0)
+
+   # Plot
+   fig, ax = plt.subplots(figsize=(8, 6))
+   w1 = jnp.linspace(-10, 10, 100)
+   w2 = jnp.linspace(-4, 4, 100)
+   W1, W2 = jnp.meshgrid(w1, w2)
+   L = 0.5 * W1**2 + 10 * W2**2
+   ax.contour(W1, W2, L, levels=20, cmap='Greys', alpha=0.4)
+   ax.plot(sgd_path[:,0], sgd_path[:,1], 'o-', color='#3498db', markersize=2, linewidth=1, label='SGD')
+   ax.plot(mom_path[:,0], mom_path[:,1], 'o-', color='#27ae60', markersize=2, linewidth=1, label='Momentum')
+   ax.plot(adam_path[:,0], adam_path[:,1], 'o-', color='#e74c3c', markersize=2, linewidth=1, label='Adam')
+   ax.plot(0, 0, 'k*', markersize=15, label='Minimum')
+   ax.set_xlabel('w₁'); ax.set_ylabel('w₂')
+   ax.set_title("Optimizer Trajectories on Elongated Quadratic")
+   ax.legend()
+   plt.grid(alpha=0.3)
+   plt.show()
+   #+end_src
+
+   *Jacobi (Rust)*
+
+   #+begin_src rust
+   use jacobi::io::plot::Figure;
+   use jacobi::prelude::*;
+
+   // Elongated quadratic: L(w1, w2) = 0.5*w1^2 + 10*w2^2
+   fn loss_fn(w: Tensor) -> Tensor {
+       0.5 * w.index(0).powf(2.0) + 10.0 * w.index(1).powf(2.0)
+   }
+
+   fn main() -> Result<()> {
+       let w0 = Tensor::from_f32(&[8.0, 3.0], &[2]);
+       let sgd = Sgd::new(&w0, 0.05);
+       let mom = Sgd::with_momentum(&w0, 0.05, 0.9);
+       let adam = Adam::new(&w0, 0.05);
+
+       let run = jit(
+           |(w0, sgd, mom, adam): (Tensor, Sgd<Tensor>, Sgd<Tensor>, Adam<Tensor>)| {
+               let xs = Tensor::zeros(&[80]);
+               let (_, sgd_pts) = scan(&xs, (w0.clone(), sgd), |(mut w, mut o), _| {
+                   let g = grad(loss_fn, &w);
+                   o.step(&mut w, &g);
+                   ((w.clone(), o), w)
+               });
+               let (_, mom_pts) = scan(&xs, (w0.clone(), mom), |(mut w, mut o), _| {
+                   let g = grad(loss_fn, &w);
+                   o.step(&mut w, &g);
+                   ((w.clone(), o), w)
+               });
+               let (_, adam_pts) = scan(&xs, (w0.clone(), adam), |(mut w, mut o), _| {
+                   let g = grad(loss_fn, &w);
+                   o.step(&mut w, &g);
+                   ((w.clone(), o), w)
+               });
+               let prepend = |pts: &Tensor| Tensor::concat(&[&w0.unsqueeze(0), pts], 0);
+               (prepend(&sgd_pts), prepend(&mom_pts), prepend(&adam_pts))
+           },
+       );
+
+       let (sgd_path, mom_path, adam_path) = run.call((w0, sgd, mom, adam))?;
+
+       Figure::new()
+           .title("Optimizer Trajectories on Elongated Quadratic")
+           .xlabel("w1")
+           .ylabel("w2")
+           .plot(&sgd_path.slice_axis(1, 0, 1).squeeze(1), &sgd_path.slice_axis(1, 1, 2).squeeze(1), Some("SGD"))?
+           .plot(&mom_path.slice_axis(1, 0, 1).squeeze(1), &mom_path.slice_axis(1, 1, 2).squeeze(1), Some("Momentum"))?
+           .plot(&adam_path.slice_axis(1, 0, 1).squeeze(1), &adam_path.slice_axis(1, 1, 2).squeeze(1), Some("Adam"))?
+           .save_svg("optimizer_trajectories.svg")?;
+       Ok(())
+   }
+   #+end_src
+
+4. Show the effect of L1 vs L2 regularisation on weight sparsity. Train linear regression with both penalties and compare the resulting weight vectors.
+
+   *PyTorch*
+
+   #+begin_src python
+   import torch
+   import matplotlib.pyplot as plt
+
+   # Synthetic data: only first 3 of 20 features are relevant
+   torch.manual_seed(0)
+   n, d = 200, 20
+   w_true = torch.zeros(d)
+   w_true[:3] = torch.tensor([3.0, -2.0, 1.5])
+   X = torch.randn(n, d)
+   y = X @ w_true + 0.5 * torch.randn(n)
+
+   def train_ridge(X, y, lam=1.0, lr=0.01, steps=2000):
+       """L2 regularised linear regression via GD."""
+       w = torch.zeros(X.shape[1])
+       for _ in range(steps):
+           pred = X @ w
+           grad = (2 / len(y)) * X.T @ (pred - y) + 2 * lam * w
+           w = w - lr * grad
+       return w
+
+   def train_lasso(X, y, lam=1.0, lr=0.01, steps=2000):
+       """L1 regularised linear regression via proximal GD."""
+       w = torch.zeros(X.shape[1])
+       for _ in range(steps):
+           pred = X @ w
+           grad = (2 / len(y)) * X.T @ (pred - y)
+           w = w - lr * grad
+           # Soft thresholding (proximal operator for L1)
+           w = torch.sign(w) * torch.clamp(torch.abs(w) - lr * lam, min=0.0)
+       return w
+
+   w_l2 = train_ridge(X, y, lam=0.1)
+   w_l1 = train_lasso(X, y, lam=0.1)
+
+   fig, axes = plt.subplots(1, 3, figsize=(14, 4))
+   axes[0].bar(range(d), w_true.numpy(), color="#333", alpha=0.7)
+   axes[0].set_title("True Weights"); axes[0].set_xlabel("Feature")
+   axes[1].bar(range(d), w_l2.numpy(), color="#3498db", alpha=0.7)
+   axes[1].set_title("L2 (Ridge): shrinks all"); axes[1].set_xlabel("Feature")
+   axes[2].bar(range(d), w_l1.numpy(), color="#e74c3c", alpha=0.7)
+   axes[2].set_title("L1 (Lasso): zeros out irrelevant"); axes[2].set_xlabel("Feature")
+   plt.tight_layout()
+   plt.show()
+
+   print(f"L2 non-zero weights: {int((w_l2.abs() > 0.01).sum())}/{d}")
+   print(f"L1 non-zero weights: {int((w_l1.abs() > 0.01).sum())}/{d}")
+   #+end_src
+
+   *JAX*
+
+   #+begin_src python
+   import jax
+   import jax.numpy as jnp
+   import matplotlib.pyplot as plt
+
+   # Synthetic data: only first 3 of 20 features are relevant
+   key = jax.random.PRNGKey(0)
+   n, d = 200, 20
+   w_true = jnp.zeros(d).at[:3].set(jnp.array([3.0, -2.0, 1.5]))
+   X = jax.random.normal(key, (n, d))
+   y = X @ w_true + 0.5 * jax.random.normal(key, (n,))
+
+   def train_ridge(X, y, lam=1.0, lr=0.01, steps=2000):
+       """L2 regularised linear regression via GD."""
+       w = jnp.zeros(X.shape[1])
+       for _ in range(steps):
+           pred = X @ w
+           grad = (2/len(y)) * X.T @ (pred - y) + 2 * lam * w
+           w = w - lr * grad
+       return w
+
+   def train_lasso(X, y, lam=1.0, lr=0.01, steps=2000):
+       """L1 regularised linear regression via proximal GD."""
+       w = jnp.zeros(X.shape[1])
+       for _ in range(steps):
+           pred = X @ w
+           grad = (2/len(y)) * X.T @ (pred - y)
+           w = w - lr * grad
+           # Soft thresholding (proximal operator for L1)
+           w = jnp.sign(w) * jnp.maximum(jnp.abs(w) - lr * lam, 0)
+       return w
+
+   w_l2 = train_ridge(X, y, lam=0.1)
+   w_l1 = train_lasso(X, y, lam=0.1)
+
+   fig, axes = plt.subplots(1, 3, figsize=(14, 4))
+   axes[0].bar(range(d), w_true, color='#333', alpha=0.7)
+   axes[0].set_title("True Weights"); axes[0].set_xlabel("Feature")
+   axes[1].bar(range(d), w_l2, color='#3498db', alpha=0.7)
+   axes[1].set_title("L2 (Ridge): shrinks all"); axes[1].set_xlabel("Feature")
+   axes[2].bar(range(d), w_l1, color='#e74c3c', alpha=0.7)
+   axes[2].set_title("L1 (Lasso): zeros out irrelevant"); axes[2].set_xlabel("Feature")
+   plt.tight_layout()
+   plt.show()
+
+   print(f"L2 non-zero weights: {int(jnp.sum(jnp.abs(w_l2) > 0.01))}/{d}")
+   print(f"L1 non-zero weights: {int(jnp.sum(jnp.abs(w_l1) > 0.01))}/{d}")
+   #+end_src
+
+   *Jacobi (Rust)*
+
+   #+begin_src rust
+   use jacobi::io::plot::Figure;
+   use jacobi::prelude::*;
+
+   fn train_ridge(x: &Tensor, y: &Tensor, lam: f64, lr: f64, steps: usize) -> Tensor {
+       let (n, d) = (x.shape()[0] as f64, x.shape()[1]);
+       let xt = x.transpose();
+       for_loop(steps, Tensor::zeros(&[d]), |_, w| {
+           let err = x.matmul(&w) - y;
+           let g = (2.0 / n) * xt.matmul(&err) + 2.0 * lam * &w;
+           w.update(&g, lr)
+       })
+   }
+
+   fn train_lasso(x: &Tensor, y: &Tensor, lam: f64, lr: f64, steps: usize) -> Tensor {
+       let (n, d) = (x.shape()[0] as f64, x.shape()[1]);
+       let xt = x.transpose();
+       for_loop(steps, Tensor::zeros(&[d]), |_, w| {
+           let err = x.matmul(&w) - y;
+           let g = (2.0 / n) * xt.matmul(&err);
+           let w_step = w.update(&g, lr);
+           // Soft thresholding (proximal operator for L1)
+           w_step.sign() * (w_step.abs() - lr * lam).max_scalar(0.0)
+       })
+   }
+
+   fn main() -> Result<()> {
+       manual_seed(0);
+       let (n, d) = (200usize, 20usize);
+       let mut w_true_vec = vec![0.0_f32; d];
+       w_true_vec[0] = 3.0;
+       w_true_vec[1] = -2.0;
+       w_true_vec[2] = 1.5;
+       let w_true = Tensor::from_f32(&w_true_vec, &[d]);
+
+       let x = Tensor::randn(&[n, d]);
+       let y = x.matmul(&w_true) + Tensor::randn(&[n]) * 0.5;
+
+       let (w_l2, w_l1) = jit(|(x, y): (Tensor, Tensor)| {
+           (
+               train_ridge(&x, &y, 0.1, 0.01, 2000),
+               train_lasso(&x, &y, 0.1, 0.01, 2000),
+           )
+       })
+       .call((x, y))?;
+
+       let nz_l2 = w_l2.abs().gt_scalar(0.01).to_i32().sum().item_i32()?;
+       let nz_l1 = w_l1.abs().gt_scalar(0.01).to_i32().sum().item_i32()?;
+       println!("L2 non-zero weights: {nz_l2}/{d}");
+       println!("L1 non-zero weights: {nz_l1}/{d}");
+
+       let feats = Tensor::arange(0.0, d as f64, 1.0);
+       Figure::new()
+           .title("L1 (Lasso) vs L2 (Ridge) Learned Weights")
+           .xlabel("Feature")
+           .ylabel("Weight")
+           .plot(&feats, &w_true, Some("True"))?
+           .plot(&feats, &w_l2, Some("L2 (Ridge)"))?
+           .plot(&feats, &w_l1, Some("L1 (Lasso)"))?
+           .save_svg("l1_vs_l2.svg")?;
+       Ok(())
+   }
+   #+end_src

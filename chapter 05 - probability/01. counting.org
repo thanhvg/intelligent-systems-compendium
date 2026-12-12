@@ -1,0 +1,391 @@
+* Counting
+:PROPERTIES:
+:CUSTOM_ID: counting
+:END:
+/Counting is the prerequisite for computing probabilities, you must know how many outcomes exist before you can assign likelihoods. This file covers the multiplication and addition rules, factorials, permutations, combinations, and the binomial coefficient, combinatorial tools that underpin sampling, hashing, and probabilistic analysis in ML./
+
+- Before we can compute probabilities, we need to count outcomes. If you want to know the chance of drawing a winning hand in poker, you first need to know how many possible hands exist and how many of those are winners. Counting is the machinery that makes probability precise.
+
+- The simplest counting principle is the *multiplication rule*. If one decision has \(m\) options and a second independent decision has \(n\) options, the total number of combined outcomes is \(m \times n\).
+
+- Picture getting dressed in the morning. You have 3 shirts and 4 pants. Each shirt can pair with every pant, giving you \(3 \times 4 = 12\) possible outfits.
+
+[[../images/counting_outfits.svg]]
+
+- The multiplication rule extends to any number of choices. If you also have 2 pairs of shoes, the total outfits become \(3 \times 4 \times 2 = 24\). Each new independent choice multiplies the count.
+
+- The *addition rule* handles "or" scenarios. If event A can happen in \(m\) ways and event B can happen in \(n\) ways, and they cannot both happen at the same time (mutually exclusive), the total number of ways is \(m + n\).
+
+- Suppose you can travel from city X to city Y by car (3 routes) or by train (2 routes). You cannot take both simultaneously, so the total options are \(3 + 2 = 5\).
+
+- When events overlap, you need to subtract the double-counted outcomes. If \(A\) and \(B\) can co-occur, the count is \(|A \cup B| = |A| + |B| - |A \cap B|\). This is the inclusion-exclusion principle, and it will reappear when we discuss probability addition rules.
+
+- The *factorial* of a non-negative integer \(n\) is the product of all positive integers up to \(n\):
+
+\[n! = n \times (n-1) \times (n-2) \times \cdots \times 2 \times 1\]
+
+- Think of the factorial as answering: in how many ways can you arrange \(n\) distinct objects in a line? Three books on a shelf can be arranged in \(3! = 3 \times 2 \times 1 = 6\) ways. By convention, \(0! = 1\).
+
+- Factorials grow extremely fast. \(10! = 3{,}628{,}800\) and \(20!\) is already over \(2.4 \times 10^{18}\). This explosive growth is why brute-force search becomes impractical in combinatorial problems.
+
+- A *permutation* is an ordered arrangement of objects. When you pick \(r\) items from \(n\) distinct objects and the order matters, the number of permutations is:
+
+\[P(n, r) = \frac{n!}{(n - r)!}\]
+
+- Imagine picking a president, vice president, and treasurer from a club of 10 people. The first role has 10 candidates, the second has 9 remaining, the third has 8. That gives \(P(10, 3) = 10 \times 9 \times 8 = 720\). The formula confirms this: \(\frac{10!}{7!} = 720\).
+
+- A *combination* is an unordered selection. When you pick \(r\) items from \(n\) and the order does not matter, we divide out the redundant orderings:
+
+\[C(n, r) = \binom{n}{r} = \frac{n!}{r!(n - r)!}\]
+
+- The notation \(\binom{n}{r}\) is read "n choose r." The key insight is that every combination corresponds to \(r!\) permutations (the \(r\) chosen items can be rearranged in \(r!\) ways), so we divide the permutation count by \(r!\).
+
+[[../images/permutation_vs_combination.svg]]
+
+- Example: from a group of 10 people, how many ways can you form a committee of 3? Order does not matter (there is no president or vice president, just members), so we use combinations:
+
+\[\binom{10}{3} = \frac{10!}{3! \cdot 7!} = \frac{10 \times 9 \times 8}{3 \times 2 \times 1} = 120\]
+
+- The same 10 people produce 720 permutations but only 120 combinations, because each group of 3 has \(3! = 6\) internal orderings.
+
+- Combinations are central to probability. The binomial coefficient \(\binom{n}{r}\) counts the number of ways to get exactly \(r\) successes in \(n\) trials, which is the heart of the binomial distribution (covered in file 03).
+
+- Let us work through a classic committee problem that combines multiple counting ideas.
+
+- *Problem*: A club has 8 men and 6 women. How many ways can you form a committee of 5 that includes exactly 3 men and 2 women?
+
+- *Step 1*: Choose 3 men from 8.
+
+\[\binom{8}{3} = \frac{8!}{3! \cdot 5!} = \frac{8 \times 7 \times 6}{3 \times 2 \times 1} = 56\]
+
+- *Step 2*: Choose 2 women from 6.
+
+\[\binom{6}{2} = \frac{6!}{2! \cdot 4!} = \frac{6 \times 5}{2 \times 1} = 15\]
+
+- *Step 3*: Apply the multiplication rule. Each selection of men can pair with each selection of women:
+
+\[56 \times 15 = 840 \text{ committees}\]
+
+- This pattern, breaking a complex counting problem into independent sub-choices and multiplying, is the standard approach in combinatorics.
+
+- There are also *permutations with repetition*. When items can repeat, choosing \(r\) items from \(n\) types gives \(n^r\) outcomes. A 4-digit PIN using digits 0-9 has \(10^4 = 10{,}000\) possibilities. Each position has 10 options, and the multiplication rule handles the rest.
+
+- *Combinations with repetition* (also called "stars and bars") count how many ways to choose \(r\) items from \(n\) types when repeats are allowed and order does not matter:
+
+\[\binom{n + r - 1}{r} = \frac{(n + r - 1)!}{r!(n - 1)!}\]
+
+- Example: choosing 3 scoops from 4 ice cream flavours (repeats allowed) gives \(\binom{4 + 3 - 1}{3} = \binom{6}{3} = 20\) options.
+
+- To summarise the counting toolkit:
+
+| Scenario                               | Formula                                |
+|----------------------------------------+----------------------------------------|
+| Ordered, no repetition (permutation)   | \(P(n,r) = \frac{n!}{(n-r)!}\)         |
+| Unordered, no repetition (combination) | \(\binom{n}{r} = \frac{n!}{r!(n-r)!}\) |
+| Ordered, with repetition               | \(n^r\)                                |
+| Unordered, with repetition             | \(\binom{n+r-1}{r}\)                   |
+
+- Every probability calculation involving equally likely outcomes uses the formula \(P(\text{event}) = \frac{\text{favourable outcomes}}{\text{total outcomes}}\). Counting gives us both numbers. With this foundation, we are ready to formalise probability itself in the next file.
+
+** Coding Tasks (use CoLab or notebook)
+:PROPERTIES:
+:CUSTOM_ID: coding-tasks-use-colab-or-notebook
+:END:
+1. Compute \(P(10, 3)\) and \(\binom{10}{3}\) using both the factorial formula and direct computation. Verify that the permutation count is always \(r!\) times the combination count.
+
+   *PyTorch*
+
+   #+begin_src python
+   import torch
+
+   def factorial_tensor(k: int) -> torch.Tensor:
+       if k == 0:
+           return torch.tensor(1.0, dtype=torch.float64)
+       return torch.arange(1, k + 1, dtype=torch.float64).prod()
+
+   n, r = 10, 3
+
+   perm = int(torch.round(factorial_tensor(n) / factorial_tensor(n - r)).item())
+   comb = int(
+       torch.round(factorial_tensor(n) / (factorial_tensor(r) * factorial_tensor(n - r))).item()
+   )
+   r_fact = int(torch.round(factorial_tensor(r)).item())
+
+   print(f"P({n},{r}) = {perm}")
+   print(f"C({n},{r}) = {comb}")
+   print(f"P / C = {perm // comb} (should equal {r}! = {r_fact})")
+   #+end_src
+
+   *JAX*
+
+   #+begin_src python
+   import jax.numpy as jnp
+   from math import factorial
+
+   n, r = 10, 3
+
+   perm = factorial(n) // factorial(n - r)
+   comb = factorial(n) // (factorial(r) * factorial(n - r))
+
+   print(f"P({n},{r}) = {perm}")
+   print(f"C({n},{r}) = {comb}")
+   print(f"P / C = {perm // comb} (should equal {r}! = {factorial(r)})")
+   #+end_src
+
+   *Jacobi (Rust)*
+
+   #+begin_src rust
+   use jacobi::prelude::*;
+
+   fn factorial_tensor(k: usize) -> Tensor {
+       if k == 0 {
+           return Tensor::from_f64(&[1.0], &[1]).squeeze(0);
+       }
+       Tensor::arange(1.0, (k + 1) as f64, 1.0).to_f64().prod()
+   }
+
+   fn main() -> Result<()> {
+       let (n, r) = (10usize, 3usize);
+
+       let perm = (factorial_tensor(n) / factorial_tensor(n - r))
+           .item_f64()?
+           .round() as u64;
+       let comb = (factorial_tensor(n) / (factorial_tensor(r) * factorial_tensor(n - r)))
+           .item_f64()?
+           .round() as u64;
+       let r_fact = factorial_tensor(r).item_f64()?.round() as u64;
+
+       println!("P({n},{r}) = {perm}");
+       println!("C({n},{r}) = {comb}");
+       println!("P / C = {} (should equal {r}! = {r_fact})", perm / comb);
+       Ok(())
+   }
+   #+end_src
+
+2. Solve the committee problem (3 men from 8, 2 women from 6) programmatically and verify by enumerating all valid committees.
+
+   *PyTorch*
+
+   #+begin_src python
+   import torch
+
+   def comb_count(n: int, r: int) -> int:
+       num = torch.arange(n - r + 1, n + 1, dtype=torch.float64).prod()
+       den = torch.arange(1, r + 1, dtype=torch.float64).prod()
+       return int(torch.round(num / den).item())
+
+   # Formula approach
+   men_ways = comb_count(8, 3)
+   women_ways = comb_count(6, 2)
+   print(f"Formula: {men_ways} × {women_ways} = {men_ways * women_ways}")
+
+   # Enumeration approach using torch.combinations
+   men_combos = torch.combinations(torch.arange(8), r=3)
+   women_combos = torch.combinations(torch.arange(6), r=2)
+   count = men_combos.shape[0] * women_combos.shape[0]
+   print(f"Enumeration: {count}")
+   #+end_src
+
+   *JAX*
+
+   #+begin_src python
+   from itertools import combinations
+   from math import factorial
+
+   def comb_count(n, r):
+       return factorial(n) // (factorial(r) * factorial(n - r))
+
+   # Formula approach
+   men_ways = comb_count(8, 3)
+   women_ways = comb_count(6, 2)
+   print(f"Formula: {men_ways} × {women_ways} = {men_ways * women_ways}")
+
+   # Enumeration approach
+   men = [f"M{i}" for i in range(1, 9)]
+   women = [f"W{i}" for i in range(1, 7)]
+   count = sum(1 for _ in combinations(men, 3) for _ in combinations(women, 2))
+   print(f"Enumeration: {count}")
+   #+end_src
+
+   *Jacobi (Rust)*
+
+   #+begin_src rust
+   use jacobi::prelude::*;
+
+   fn comb_count(n: usize, r: usize) -> Result<u64> {
+       let num = Tensor::arange((n - r + 1) as f64, (n + 1) as f64, 1.0)
+           .to_f64()
+           .prod();
+       let den = Tensor::arange(1.0, (r + 1) as f64, 1.0).to_f64().prod();
+       Ok((num / den).item_f64()?.round() as u64)
+   }
+
+   fn main() -> Result<()> {
+       // Formula approach
+       let men_ways = comb_count(8, 3)?;
+       let women_ways = comb_count(6, 2)?;
+       println!("Formula: {men_ways} x {women_ways} = {}", men_ways * women_ways);
+
+       // Enumeration approach
+       let mut count = 0u64;
+       for m1 in 0..8 {
+           for m2 in (m1 + 1)..8 {
+               for m3 in (m2 + 1)..8 {
+                   for w1 in 0..6 {
+                       for _w2 in (w1 + 1)..6 {
+                           let _ = (m1, m2, m3, w1);
+                           count += 1;
+                       }
+                   }
+               }
+           }
+       }
+       println!("Enumeration: {count}");
+       Ok(())
+   }
+   #+end_src
+
+3. Count how many 4-character passwords can be made from 26 lowercase letters (with repetition allowed). Then count how many contain no repeated letters.
+
+   *PyTorch*
+
+   #+begin_src python
+   import torch
+
+   n, r = 26, 4
+
+   with_rep = int((torch.tensor(float(n), dtype=torch.float64) ** r).item())
+   without_rep = int(torch.arange(n - r + 1, n + 1, dtype=torch.float64).prod().round().item())
+
+   print(f"With repetition:    {with_rep:>10,}")
+   print(f"Without repetition: {without_rep:>10,}")
+   print(f"Fraction with repeats: {1 - without_rep / with_rep:.2%}")
+   #+end_src
+
+   *JAX*
+
+   #+begin_src python
+   from math import factorial
+
+   n = 26
+   r = 4
+
+   with_rep = n ** r
+   without_rep = factorial(n) // factorial(n - r)
+
+   print(f"With repetition:    {with_rep:>10,}")
+   print(f"Without repetition: {without_rep:>10,}")
+   print(f"Fraction with repeats: {1 - without_rep/with_rep:.2%}")
+   #+end_src
+
+   *Jacobi (Rust)*
+
+   #+begin_src rust
+   use jacobi::prelude::*;
+
+   fn main() -> Result<()> {
+       let (n, r) = (26usize, 4usize);
+
+       let with_rep = Tensor::scalar(n as f64)
+           .to_f64()
+           .powf(r as f64)
+           .item_f64()?
+           .round() as u64;
+       let without_rep = Tensor::arange((n - r + 1) as f64, (n + 1) as f64, 1.0)
+           .to_f64()
+           .prod()
+           .item_f64()?
+           .round() as u64;
+
+       println!("With repetition:    {with_rep:>10}");
+       println!("Without repetition: {without_rep:>10}");
+       println!(
+           "Fraction with repeats: {:.2}%",
+           (1.0 - without_rep as f64 / with_rep as f64) * 100.0
+       );
+       Ok(())
+   }
+   #+end_src
+
+4. Simulate the birthday problem: in a group of \(k\) people, what is the probability that at least two share a birthday? Plot the probability for \(k = 1\) to \(60\) and find where it crosses 50%.
+
+   *PyTorch*
+
+   #+begin_src python
+   import torch
+   import matplotlib.pyplot as plt
+
+   ks = torch.arange(1, 61)
+   factors = (365.0 - torch.arange(60, dtype=torch.float64)) / 365.0
+   probs = 1.0 - torch.cumprod(factors, dim=0)
+   cross = int((probs >= 0.5).nonzero()[0].item()) + 1
+
+   plt.figure(figsize=(8, 4))
+   plt.plot(ks.numpy(), probs.numpy(), color="#3498db", linewidth=2)
+   plt.axhline(y=0.5, color="#e74c3c", linestyle="--", alpha=0.7, label="50%")
+   plt.axvline(x=cross, color="#e74c3c", linestyle="--", alpha=0.7)
+   plt.xlabel("Group size (k)")
+   plt.ylabel("P(at least one shared birthday)")
+   plt.title(f"Birthday Problem (crosses 50% at k={cross})")
+   plt.legend()
+   plt.grid(alpha=0.3)
+   plt.show()
+   #+end_src
+
+   *JAX*
+
+   #+begin_src python
+   import jax
+   import jax.numpy as jnp
+   import matplotlib.pyplot as plt
+
+   def birthday_prob_exact(k):
+       """Probability of at least one shared birthday in group of k."""
+       p_no_match = 1.0
+       for i in range(k):
+           p_no_match *= (365 - i) / 365
+       return 1 - p_no_match
+
+   ks = list(range(1, 61))
+   probs = [birthday_prob_exact(k) for k in ks]
+
+   plt.figure(figsize=(8, 4))
+   plt.plot(ks, probs, color="#3498db", linewidth=2)
+   plt.axhline(y=0.5, color="#e74c3c", linestyle="--", alpha=0.7, label="50%")
+   cross = next(k for k, p in zip(ks, probs) if p >= 0.5)
+   plt.axvline(x=cross, color="#e74c3c", linestyle="--", alpha=0.7)
+   plt.xlabel("Group size (k)")
+   plt.ylabel("P(at least one shared birthday)")
+   plt.title(f"Birthday Problem (crosses 50% at k={cross})")
+   plt.legend()
+   plt.grid(alpha=0.3)
+   plt.show()
+   #+end_src
+
+   *Jacobi (Rust)*
+
+   #+begin_src rust
+   use jacobi::io::plot::Figure;
+   use jacobi::prelude::*;
+
+   fn main() -> Result<()> {
+       let ks = Tensor::arange(1.0, 61.0, 1.0);
+       let idx = Tensor::arange(0.0, 60.0, 1.0);
+       let factors = (365.0 - &idx) / 365.0;
+       let probs = 1.0 - factors.cumprod();
+
+       let prob_vals = probs.to_vec_f32()?;
+       let cross = prob_vals.iter().position(|&p| p >= 0.5).unwrap() + 1;
+       println!("Crosses 50% at k = {cross} (P = {:.4})", prob_vals[cross - 1]);
+
+       let half_line = Tensor::full(&[60], 0.5, Dtype::F32);
+       Figure::new()
+           .title(&format!("Birthday Problem (crosses 50% at k={cross})"))
+           .xlabel("Group size (k)")
+           .ylabel("P(at least one shared birthday)")
+           .plot(&ks, &probs, Some("P(shared birthday)"))?
+           .plot(&ks, &half_line, Some("50%"))?
+           .save_svg("birthday_problem.svg")?;
+       Ok(())
+   }
+   #+end_src

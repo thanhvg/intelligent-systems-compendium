@@ -1,0 +1,827 @@
+* Triton and TPUs
+:PROPERTIES:
+:CUSTOM_ID: triton-and-tpus
+:END:
+/CUDA C is powerful but verbose. Triton and newer tile-centric DSLs let you write high-performance GPU kernels with far less boilerplate, while TPUs and JAX Pallas offer a distinct compiler-driven path on custom silicon. This file covers Triton and the modern GPU kernel DSL ecosystem, Flash Attention as a case study, Google TPU generations and JAX Pallas with Mosaic, and how to choose the right tool. For Vulkan, Metal/MLX, ROCm/HIP, and cross-platform GPU compute, see file 04./
+
+- The previous file taught GPU programming in CUDA C. This file climbs the abstraction ladder: Triton gives you 80% of CUDA's performance with 20% of the effort, in Python. TPUs and Vulkan provide alternative hardware targets for specific use cases.
+
+** Triton: GPU Kernels in Python
+:PROPERTIES:
+:CUSTOM_ID: triton-gpu-kernels-in-python
+:END:
+- *Triton* (OpenAI) is a Python-based language for writing GPU kernels. Instead of reasoning about individual threads (CUDA), you reason about *blocks* of data. Triton's compiler handles thread mapping, memory coalescing, shared memory management, and many optimisations automatically.
+
+- *Why Triton matters*: CUDA C requires deep knowledge of warp scheduling, shared memory bank conflicts, register pressure, and coalescing patterns. Triton abstracts most of this away, making GPU kernel development accessible to ML researchers who know Python but not systems programming.
+
+*** Your First Triton Kernel
+:PROPERTIES:
+:CUSTOM_ID: your-first-triton-kernel
+:END:
+*Python*
+
+#+begin_src python
+import triton
+import triton.language as tl
+import torch
+
+@triton.jit
+def add_kernel(
+    x_ptr, y_ptr, output_ptr,
+    n_elements,
+    BLOCK_SIZE: tl.constexpr,  # compile-time constant
+):
+    # Each program instance processes one block of BLOCK_SIZE elements
+    pid = tl.program_id(axis=0)  # which block am I?
+    block_start = pid * BLOCK_SIZE
+
+    # Offsets for this block
+    offsets = block_start + tl.arange(0, BLOCK_SIZE)
+
+    # Mask to handle the case where n_elements is not a multiple of BLOCK_SIZE
+    mask = offsets < n_elements
+
+    # Load data (masked: out-of-bounds reads return 0)
+    x = tl.load(x_ptr + offsets, mask=mask)
+    y = tl.load(y_ptr + offsets, mask=mask)
+
+    # Compute
+    output = x + y
+
+    # Store result
+    tl.store(output_ptr + offsets, output, mask=mask)
+
+
+def add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    output = torch.empty_like(x)
+    n_elements = output.numel()
+
+    # Launch: one program per block
+    grid = lambda meta: (triton.cdiv(n_elements, meta['BLOCK_SIZE']),)
+    add_kernel[grid](x, y, output, n_elements, BLOCK_SIZE=1024)
+
+    return output
+
+
+# Usage
+x = torch.randn(1000000, device='cuda')
+y = torch.randn(1000000, device='cuda')
+z = add(x, y)
+#+end_src
+
+*CUDA Rust (cutile-rs)*
+
+#+begin_src rust
+// NVIDIA CUDA Rust tile programming model (JIT-compiled via Tile IR)
+use cutile::prelude::*;
+
+#[cutile::module]
+mod kernel {
+    use cutile::core::*;
+
+    #[cutile::entry()]
+    fn add<const B: i32>(
+        z: &mut Tensor<f32, { [B] }>,
+        x: &Tensor<f32, { [-1] }>,
+        y: &Tensor<f32, { [-1] }>,
+    ) {
+        // Load tiles matching the partitioned output shape, add, and store
+        let tx = x.load_like(z);
+        let ty = y.load_like(z);
+        z.store(tx + ty);
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let n = 1_000_000usize;
+    let x = api::randn::<f32>(&[n], 0.0, 1.0, None).sync()?;
+    let y = api::randn::<f32>(&[n], 0.0, 1.0, None).sync()?;
+    let z = api::zeros::<f32>(&[n]).partition([1024]);
+
+    let (z, _x, _y) = kernel::add(z, x, y).sync()?;
+    let h_z = z.unpartition().to_host_vec().sync()?;
+    println!("z[0] = {:.4}", h_z[0]);
+    Ok(())
+}
+#+end_src
+
+- *Key differences from CUDA*:
+  - No explicit thread management. You think in *blocks* (programs), not threads.
+  - =tl.arange(0, BLOCK_SIZE)= creates a vector of offsets for the entire block. All operations on this vector are implicitly vectorised.
+  - =mask= handles boundary conditions (like AVX-512 mask registers, file 01). No scalar cleanup loop needed.
+  - =tl.load= and =tl.store= handle coalesced access automatically.
+  - =@triton.jit= compiles the function to PTX (GPU assembly) at first call, then caches the compiled kernel.
+
+*** Triton Softmax Kernel
+:PROPERTIES:
+:CUSTOM_ID: triton-softmax-kernel
+:END:
+- Softmax is a great Triton example because it requires multiple passes over the data (max, subtract, exp, sum, divide) and benefits from keeping data in SRAM (shared memory) between passes:
+
+*Python*
+
+#+begin_src python
+@triton.jit
+def softmax_kernel(
+    output_ptr, input_ptr, input_row_stride, output_row_stride, n_cols,
+    BLOCK_SIZE: tl.constexpr,
+):
+    # Each program handles one row
+    row_idx = tl.program_id(0)
+    row_start = input_ptr + row_idx * input_row_stride
+
+    # Load the row
+    col_offsets = tl.arange(0, BLOCK_SIZE)
+    mask = col_offsets < n_cols
+    row = tl.load(row_start + col_offsets, mask=mask, other=-float('inf'))
+
+    # Softmax: max for numerical stability, then exp, then normalise
+    row_max = tl.max(row, axis=0)
+    numerator = tl.exp(row - row_max)
+    denominator = tl.sum(numerator, axis=0)
+    softmax_output = numerator / denominator
+
+    # Store result
+    output_start = output_ptr + row_idx * output_row_stride
+    tl.store(output_start + col_offsets, softmax_output, mask=mask)
+#+end_src
+
+*CUDA Rust (cutile-rs)*
+
+#+begin_src rust
+use cutile::prelude::*;
+
+#[cutile::module]
+mod kernel {
+    use cutile::core::*;
+
+    #[cutile::entry()]
+    fn softmax<const BM: i32, const BN: i32>(
+        y: &mut Tensor<f32, { [BM, BN] }>,
+        x: &Tensor<f32, { [-1, -1] }>,
+    ) {
+        // Load a tile of rows into SRAM
+        let tile_x = x.load_like(y);
+
+        // Row-wise max for numerical stability, broadcast across columns
+        let row_max = reduce_max(tile_x, 1)
+            .reshape(shape![BM, 1])
+            .broadcast(y.shape());
+        let numerator = exp(tile_x - row_max);
+
+        // Row-wise sum of exponentials and normalisation in one fused pass
+        let denom = reduce_sum(numerator, 1)
+            .reshape(shape![BM, 1])
+            .broadcast(y.shape());
+        y.store(numerator / denom);
+    }
+}
+#+end_src
+
+- In PyTorch, =F.softmax(x, dim=-1)= launches 3 separate kernels (max, exp-and-sum, divide), each reading from and writing to global memory. The Triton version does everything in one kernel, keeping data in registers/SRAM. This *kernel fusion* is why custom Triton kernels can be 2-4x faster than PyTorch's built-in operations.
+
+*** Triton Auto-Tuning
+:PROPERTIES:
+:CUSTOM_ID: triton-auto-tuning
+:END:
+- Triton supports *auto-tuning*: try multiple configurations and pick the fastest:
+
+*Python*
+
+#+begin_src python
+@triton.autotune(
+    configs=[
+        triton.Config({'BLOCK_SIZE_M': 128, 'BLOCK_SIZE_N': 128, 'BLOCK_SIZE_K': 32}),
+        triton.Config({'BLOCK_SIZE_M': 64, 'BLOCK_SIZE_N': 256, 'BLOCK_SIZE_K': 32}),
+        triton.Config({'BLOCK_SIZE_M': 256, 'BLOCK_SIZE_N': 64, 'BLOCK_SIZE_K': 64}),
+    ],
+    key=['M', 'N', 'K'],  # re-tune when these change
+)
+@triton.jit
+def matmul_kernel(a_ptr, b_ptr, c_ptr, M, N, K, ...):
+    ...
+#+end_src
+
+*CUDA Rust (cutile-rs)*
+
+#+begin_src rust
+use cutile::prelude::*;
+
+#[cutile::module]
+mod kernel {
+    use cutile::core::*;
+
+    // Tile dimensions are const generics — specialised per configuration at JIT time
+    #[cutile::entry()]
+    fn gemm<const BM: i32, const BN: i32, const BK: i32, const K: i32>(
+        z: &mut Tensor<f32, { [BM, BN] }>,
+        x: &Tensor<f32, { [-1, K] }>,
+        y: &Tensor<f32, { [K, -1] }>,
+    ) {
+        let part_x = x.partition(shape![BM, BK]);
+        let part_y = y.partition(shape![BK, BN]);
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let mut tile_z = load_tile_mut(z);
+
+        for i in 0i32..(K / BK) {
+            let tile_x = part_x.load([pid.0, i]);
+            let tile_y = part_y.load([i, pid.1]);
+            tile_z = mma(tile_x, tile_y, tile_z);
+        }
+        z.store(tile_z);
+    }
+}
+
+// Dispatch different tile configurations by partitioning the output tensor:
+//   let z_128x128 = api::zeros::<f32>(&[m, n]).partition([128, 128]);
+//   let z_64x256  = api::zeros::<f32>(&[m, n]).partition([64, 256]);
+#+end_src
+
+- Triton benchmarks each configuration on the actual hardware and selects the fastest. The optimal tile sizes depend on the GPU architecture, matrix dimensions, and memory layout --- auto-tuning finds them without manual experimentation.
+
+*** Triton vs CUDA: When to Use Each
+:PROPERTIES:
+:CUSTOM_ID: triton-vs-cuda-when-to-use-each
+:END:
+|                       | Triton                        | CUDA C                       |
+|-----------------------+-------------------------------+------------------------------|
+| Language              | Python                        | C/C++                        |
+| Abstraction           | Block-level                   | Thread-level                 |
+| Development speed     | Fast (10-50 lines per kernel) | Slow (100-500 lines)         |
+| Performance ceiling   | ~80-95% of hand-tuned CUDA    | 100% (full hardware control) |
+| Shared memory         | Automatic                     | Manual                       |
+| Coalescing            | Automatic                     | Manual                       |
+| Warp-level primitives | Limited                       | Full (shuffle, vote, etc.)   |
+| Hardware support      | NVIDIA and AMD ROCm           | NVIDIA only                  |
+
+- *Use Triton* for: fused kernels, custom attention patterns, activation functions, most ML research kernel needs.
+- *Use CUDA C* for: maximum performance (the last 5-20%), warp-level primitives, complex data-dependent parallelism, when Triton cannot express your pattern.
+
+*** The Modern GPU Kernel DSL Ecosystem
+:PROPERTIES:
+:CUSTOM_ID: the-modern-gpu-kernel-dsl-ecosystem
+:END:
+- For several years engineers faced a sharp cliff between Python-level Triton (ergonomic but sometimes leaving performance on the table on Hopper and Blackwell) and raw C++ CUTLASS/CUDA (fast but famously hard to write). A vibrant ecosystem of tile-centric kernel DSLs now bridges that middle ground.
+
+- *Triton 3 advances.* Modern Triton has evolved well beyond its original Ampere-era design. Recent releases add native *TMA descriptor* tensor loads (=tl.make_tensor_descriptor=), compiler-driven *warp specialisation* and multi-stage software pipelining for Hopper and Blackwell Tensor Cores, lower-level escape hatches (such as Gluon and Meta's TLX extensions) when explicit warp-group control is required, and mature *AMD ROCm* lowering with wave-pipelining on Instinct GPUs.
+
+- *ThunderKittens.* Created at Stanford, *ThunderKittens* is a lightweight, tile-centric C++ embedded DSL built around small, hardware-aligned tile primitives (starting from \(16 \times 16\) register and shared-memory tiles) that map straight onto Tensor Cores, TMA loads, and warp-group pipelines. Instead of wrestling with thousands of lines of raw PTX or deep C++ template metaprogramming, authors compose clean tile operations (=load=, =mma=, =exp=, =store=) and routinely match or approach hand-tuned CUDA libraries in a fraction of the code.
+
+- *CuTe DSL and TileLang.* Two Python-fronted DSLs push explicit hardware control into Python workflows.
+
+  - *CuTe DSL* (from NVIDIA's CUTLASS team) exposes CuTe's layout algebra, TMA transfers, swizzled shared memory, and Blackwell's =tcgen05= and TMEM allocations directly in Python, delivering near-zero-overhead Blackwell kernels without C++ compile times.
+  - *TileLang* sits cleanly between Triton and CUTLASS by letting developers declare explicit shared-memory buffers and software pipeline stages in Python while an automated layout-inference compiler solves thread mapping and swizzling underneath. It has proved particularly effective for complex modern attention variants such as Multi-head Latent Attention (MLA).
+
+** Case Study: Flash Attention
+:PROPERTIES:
+:CUSTOM_ID: case-study-flash-attention
+:END:
+- *Flash Attention* (Dao et al., 2022) is the most impactful custom kernel in recent ML. It computes attention with \(O(n)\) memory instead of \(O(n^2)\), enabling much longer sequences.
+
+- *The problem*: standard attention computes \(\text{softmax}(QK^T / \sqrt{d}) \cdot V\). The \(QK^T\) matrix is \(n \times n\) where \(n\) is the sequence length. For \(n = 128K\), this matrix is \(128K \times 128K \times 4\) bytes = 64 GB. It does not fit in GPU memory.
+
+- *The insight*: you do not need to materialise the full \(n \times n\) matrix. Compute attention in *tiles*: load a block of \(Q\), a block of \(K\), compute their partial attention scores, accumulate, and move to the next block. The \(n \times n\) matrix is never fully materialised --- only one tile at a time exists in SRAM.
+
+- *Online softmax*: the tricky part is softmax, which requires knowing the maximum across the entire row (for numerical stability). Flash Attention uses the *online softmax* trick: maintain a running maximum and rescale previously computed values when a new maximum is found. This allows softmax to be computed incrementally, one tile at a time.
+
+- The algorithm:
+
+#+begin_example
+For each block of Q rows:
+    For each block of K columns:
+        1. Load Q_block from HBM to SRAM
+        2. Load K_block from HBM to SRAM
+        3. Compute S_block = Q_block @ K_block.T (in SRAM)
+        4. Update running max, rescale previous results
+        5. Compute exp(S_block - running_max)
+        6. Update running sum and output accumulator
+    Load V_block and compute final output
+    Write output block back to HBM
+#+end_example
+
+- *Why it is fast*: the inner loop operates entirely in SRAM (shared memory). Global memory (HBM) is only accessed to load blocks of Q, K, V and write the final output. The data reuse factor is proportional to the SRAM size, which is ~100x faster to access than HBM.
+
+- Flash Attention is implemented in both Triton and CUDA C. The CUDA version is faster (~10% more efficient), but the Triton version is far more readable and modifiable, which matters for research on new attention variants.
+
+** TPU Architecture
+:PROPERTIES:
+:CUSTOM_ID: tpu-architecture
+:END:
+- *TPUs* (Tensor Processing Units) are Google's custom ML accelerators. They take a radically different approach from GPUs:
+
+- *Systolic arrays*: the TPU's core compute unit is a *Matrix Multiply Unit (MXU)*, a 128×128 or 256×256 systolic array that computes matrix multiplications by flowing data through a grid of multiply-accumulate units. Data enters from the edges and propagates through the array, with each unit performing one multiply-add and passing results to the next.
+
+- Unlike GPUs (which schedule thousands of independent threads), the systolic array is a single, deterministic data flow. There is no thread scheduling, no warp divergence, no branch prediction. This simplicity makes the MXU extremely energy-efficient for matrix multiplication.
+
+- *HBM and TPU generation evolution.* Modern Google TPUs pair systolic MXUs with large High Bandwidth Memory pools, dedicated *SparseCores* (accelerating embedding lookups and sparse workloads), and high-speed 3D torus *Inter-Chip Interconnects (ICI)* that scale cleanly to thousands of chips.
+
+| TPU Generation       | Role                                              | HBM per Chip | HBM Bandwidth | Peak Compute (per Chip)                    | Max Pod Scale |
+|----------------------+---------------------------------------------------+--------------+---------------+--------------------------------------------+---------------|
+| *TPU v5p*            | Large-scale training                              | 95 GiB       | 2,765 GB/s    | 459 TFLOPS BF16                            | 8,960 chips   |
+| *TPU v6e (Trillium)* | High-efficiency mainstream training and inference | 32 GiB       | 1,638 GB/s    | 918 TFLOPS BF16 (doubled MXU size)         | 256 chips     |
+| *TPU v7 (Ironwood)*  | Frontier inference and massive scale training     | 192 GiB      | 7,380 GB/s    | 2,307 TFLOPS BF16, 4,614 TFLOPS native FP8 | 9,216 chips   |
+
+- Notice the trajectory from *v5p* through *Trillium (v6e)* to *Ironwood (v7)*. Trillium doubled peak matrix compute per chip with major gains in performance per watt, while Ironwood was engineered specifically for the age of inference and reasoning models, quadrupling HBM bandwidth over Trillium, introducing native high-throughput FP8 arithmetic, and linking up to 9,216 chips into a single coherent 3D torus Superpod.
+
+- *ICI (Inter-Chip Interconnect)* links TPU chips directly into optical-switched 2D and 3D torus pods without external InfiniBand switches, so data, tensor, and pipeline parallelism (chapter 6, chapter 21) compile straight into collective communications inside XLA.
+
+- *BFloat16*: TPUs were the first to use bfloat16 (chapter 16, file 02). BF16 has the same exponent range as float32 (preventing overflow during training) with less mantissa precision. This tradeoff is ideal for ML, where gradient values span a wide range but do not need 23 bits of precision.
+
+*** Programming TPUs: JAX and Pallas
+:PROPERTIES:
+:CUSTOM_ID: programming-tpus-jax-and-pallas
+:END:
+- TPUs are programmed through *JAX* and *XLA*. You write Python/JAX code, =jax.jit= compiles it to XLA HLO, and XLA compiles HLO to TPU-specific instructions. No CUDA, no C++.
+
+  *PyTorch*
+
+  #+begin_src python
+  import torch
+
+  @torch.compile
+  def matmul(a, b):
+      return a @ b
+
+  # Runs on CPU, GPU, or TPU (via torch_xla) depending on the device
+  a = torch.ones((1024, 1024))
+  b = torch.ones((1024, 1024))
+  c = matmul(a, b)
+  #+end_src
+
+  *JAX*
+
+  #+begin_src python
+  import jax
+  import jax.numpy as jnp
+
+  @jax.jit
+  def matmul(a, b):
+      return jnp.dot(a, b)
+
+  # This runs on CPU, GPU, or TPU depending on the device
+  a = jnp.ones((1024, 1024))
+  b = jnp.ones((1024, 1024))
+  c = matmul(a, b)
+  #+end_src
+
+  *Jacobi (Rust)*
+
+  #+begin_src rust
+  use jacobi::prelude::*;
+
+  fn main() -> Result<()> {
+      let matmul = jit(|(a, b): (Tensor, Tensor)| a.matmul(&b));
+
+      // Compiled via XLA/PJRT: runs on CPU, CUDA, Metal, ROCm, or TPU
+      let a = Tensor::ones(&[1024, 1024]);
+      let b = Tensor::ones(&[1024, 1024]);
+      let c = matmul.call((a, b))?;
+      println!("Backend: {}, c[0, 0] = {}", backend_name()?, c.index(0).index(0).item()?);
+      Ok(())
+  }
+  #+end_src
+
+- *Pallas and Mosaic (TPU and GPU kernels in JAX).* *Pallas* is JAX's built-in kernel authoring extension, giving you tile-level control over on-chip SRAM, explicit block specifications (=BlockSpec=), and manual pipelining without leaving JAX or breaking automatic differentiation and =jax.jit= fusion.
+
+  *Python*
+
+  #+begin_src python
+  from jax.experimental import pallas as pl
+  import jax.numpy as jnp
+
+  def add_kernel(x_ref, y_ref, o_ref):
+      o_ref[...] = x_ref[...] + y_ref[...]
+
+  def add_pallas(x, y):
+      return pl.pallas_call(
+          add_kernel,
+          out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
+          grid=(x.shape[0] // 128,),
+          in_specs=[pl.BlockSpec((128,), lambda i: (i,)),
+                    pl.BlockSpec((128,), lambda i: (i,))],
+          out_specs=pl.BlockSpec((128,), lambda i: (i,)),
+      )(x, y)
+  #+end_src
+
+  *CUDA Rust (cutile-rs)*
+
+  #+begin_src rust
+  use cutile::prelude::*;
+
+  #[cutile::module]
+  mod kernel {
+      use cutile::core::*;
+
+      // Each tile block operates on a 128-element slice in on-chip SRAM
+      #[cutile::entry()]
+      fn add<const B: i32>(
+          o: &mut Tensor<f32, { [B] }>,
+          x: &Tensor<f32, { [-1] }>,
+          y: &Tensor<f32, { [-1] }>,
+      ) {
+          let tx = x.load_like(o);
+          let ty = y.load_like(o);
+          o.store(tx + ty);
+      }
+  }
+
+  fn add_cutile(
+      x: Tensor<f32>,
+      y: Tensor<f32>,
+  ) -> Result<Tensor<f32>, Box<dyn std::error::Error>> {
+      let n = x.shape()[0];
+      let out = api::zeros::<f32>(&[n]).partition([128]);
+      let (out, _x, _y) = kernel::add(out, x, y).sync()?;
+      Ok(out.unpartition())
+  }
+  #+end_src
+
+- Under the hood, Pallas lowers kernels through *Mosaic*, Google's MLIR-based compiler dialect inside XLA.
+
+  - *Mosaic TPU* compiles Pallas kernels directly to TPU TensorCores, Vector Processing Units, SparseCores, and asynchronous DMA transfers, powering production FlashAttention and custom mixture-of-experts kernels on v5p, Trillium, and Ironwood.
+  - *Mosaic GPU* brings that same explicit lowering path to modern NVIDIA GPUs (alongside Pallas's Triton backend), exposing Hopper and Blackwell primitives such as TMA transfers, =wgmma=, warp specialisation, and asynchronous barriers straight from Python inside JAX.
+
+*** GPU vs TPU
+:PROPERTIES:
+:CUSTOM_ID: gpu-vs-tpu
+:END:
+|                    | GPU (NVIDIA)                       | TPU (Google)                                 |
+|--------------------+------------------------------------+----------------------------------------------|
+| Availability       | Any cloud, on-premise              | Google Cloud only                            |
+| Programming        | CUDA C, Triton, PyTorch            | JAX/XLA, Pallas                              |
+| Flexibility        | General-purpose compute            | Optimised for matrix-heavy ML                |
+| Peak matmul FLOPS  | Very high (Tensor Cores)           | Very high (MXU)                              |
+| Non-matmul ops     | Good                               | Slower (routed through vector unit, not MXU) |
+| Multi-chip scaling | NVLink (8 GPUs), InfiniBand        | ICI (thousands of TPUs, tighter integration) |
+| Cost efficiency    | Competitive                        | Often cheaper for large-scale training       |
+| Ecosystem          | Largest (PyTorch, TensorFlow, JAX) | JAX-focused                                  |
+
+- *Use GPUs* for: most ML workloads, PyTorch-based research, inference serving, workloads with significant non-matmul computation.
+- *Use TPUs* for: large-scale JAX training (thousands of chips), cost-sensitive training on Google Cloud, workloads that are dominated by matrix multiplies.
+
+** Choosing the Right Tool
+:PROPERTIES:
+:CUSTOM_ID: choosing-the-right-tool
+:END:
+| Workload                       | Best Tool                           | Why                                                        |
+|--------------------------------+-------------------------------------+------------------------------------------------------------|
+| ML training (PyTorch)          | NVIDIA GPU + CUDA/Triton            | Largest ecosystem, best tooling                            |
+| ML training (JAX, large-scale) | TPU or NVIDIA GPU                   | TPU for cost at Google-scale, GPU for flexibility          |
+| Custom fused kernels           | Triton (Python) or CUDA C           | Triton for speed of development, CUDA for peak performance |
+| JAX custom kernels             | Pallas                              | Only option for TPU, works on GPU too                      |
+| Cross-platform inference       | Vulkan (file 04) or ONNX Runtime    | Runs on any GPU vendor                                     |
+| Mobile/edge inference          | Metal/MLX (Apple), Vulkan (Android) | Platform-specific accelerators                             |
+| Browser inference              | WebGPU (file 04)                    | Only option in the browser                                 |
+| CPU-only inference             | ONNX Runtime + AVX/NEON             | No GPU needed, uses SIMD (file 01)                         |
+| Novel hardware                 | Vendor-specific SDK                 | Each accelerator has its own toolchain                     |
+
+** Coding Tasks (use CoLab with GPU runtime)
+:PROPERTIES:
+:CUSTOM_ID: coding-tasks-use-colab-with-gpu-runtime
+:END:
+1. Write and run a Triton kernel for vector addition. Compare its performance against PyTorch's built-in addition.
+
+   *Python*
+
+   #+begin_src python
+   import triton
+   import triton.language as tl
+   import torch
+   import time
+
+   @triton.jit
+   def add_kernel(x_ptr, y_ptr, out_ptr, n, BLOCK: tl.constexpr):
+       pid = tl.program_id(0)
+       offs = pid * BLOCK + tl.arange(0, BLOCK)
+       mask = offs < n
+       x = tl.load(x_ptr + offs, mask=mask)
+       y = tl.load(y_ptr + offs, mask=mask)
+       tl.store(out_ptr + offs, x + y, mask=mask)
+
+   n = 10_000_000
+   x = torch.randn(n, device='cuda')
+   y = torch.randn(n, device='cuda')
+
+   # Triton
+   out_triton = torch.empty_like(x)
+   grid = lambda meta: (triton.cdiv(n, meta['BLOCK']),)
+   add_kernel[grid](x, y, out_triton, n, BLOCK=1024)
+
+   # PyTorch
+   out_torch = x + y
+
+   # Verify correctness
+   assert torch.allclose(out_triton, out_torch, atol=1e-5)
+
+   # Benchmark
+   torch.cuda.synchronize()
+   start = time.time()
+   for _ in range(1000):
+       add_kernel[grid](x, y, out_triton, n, BLOCK=1024)
+   torch.cuda.synchronize()
+   triton_time = (time.time() - start) / 1000
+
+   start = time.time()
+   for _ in range(1000):
+       out_torch = x + y
+   torch.cuda.synchronize()
+   torch_time = (time.time() - start) / 1000
+
+   print(f"Triton:  {triton_time*1000:.3f} ms")
+   print(f"PyTorch: {torch_time*1000:.3f} ms")
+   print(f"Ratio:   {torch_time/triton_time:.2f}x")
+   #+end_src
+
+   *CUDA Rust (cutile-rs)*
+
+   #+begin_src rust
+   use cutile::prelude::*;
+   use std::time::Instant;
+
+   #[cutile::module]
+   mod kernel {
+       use cutile::core::*;
+
+       #[cutile::entry()]
+       fn add<const B: i32>(
+           out: &mut Tensor<f32, { [B] }>,
+           x: &Tensor<f32, { [-1] }>,
+           y: &Tensor<f32, { [-1] }>,
+       ) {
+           let tx = x.load_like(out);
+           let ty = y.load_like(out);
+           out.store(tx + ty);
+       }
+   }
+
+   fn main() -> Result<(), Box<dyn std::error::Error>> {
+       let n = 10_000_000usize;
+       let x = api::randn::<f32>(&[n], 0.0, 1.0, None).sync()?;
+       let y = api::randn::<f32>(&[n], 0.0, 1.0, None).sync()?;
+
+       // Warm up (triggers Tile IR JIT compilation)
+       let out = api::zeros::<f32>(&[n]).partition([1024]);
+       let (mut out, mut x, mut y) = kernel::add(out, x, y).sync()?;
+
+       // Verify against host reference
+       let h_x = x.to_host_vec().sync()?;
+       let h_y = y.to_host_vec().sync()?;
+       let h_out = out.unpartition().to_host_vec().sync()?;
+       let max_err = h_x
+           .iter()
+           .zip(&h_y)
+           .zip(&h_out)
+           .map(|((&a, &b), &c)| (a + b - c).abs())
+           .fold(0.0f32, f32::max);
+       assert!(max_err < 1e-5);
+
+       // Benchmark 1000 launches
+       let mut out = api::zeros::<f32>(&[n]).partition([1024]);
+       let start = Instant::now();
+       for _ in 0..1000 {
+           (out, x, y) = kernel::add(out, x, y).sync()?;
+       }
+       let cutile_ms = start.elapsed().as_secs_f64() * 1000.0 / 1000.0;
+       println!("cutile-rs: {cutile_ms:.3} ms");
+       Ok(())
+   }
+   #+end_src
+
+2. Write a Triton fused kernel that does multiply + add + ReLU in a single pass. Compare against three separate PyTorch operations.
+
+   *Python*
+
+   #+begin_src python
+   import triton
+   import triton.language as tl
+   import torch
+   import time
+
+   @triton.jit
+   def fused_mul_add_relu_kernel(x_ptr, w_ptr, b_ptr, out_ptr, n, BLOCK: tl.constexpr):
+       pid = tl.program_id(0)
+       offs = pid * BLOCK + tl.arange(0, BLOCK)
+       mask = offs < n
+       x = tl.load(x_ptr + offs, mask=mask)
+       w = tl.load(w_ptr + offs, mask=mask)
+       b = tl.load(b_ptr + offs, mask=mask)
+       result = tl.maximum(x * w + b, 0.0)  # fused: mul + add + relu
+       tl.store(out_ptr + offs, result, mask=mask)
+
+   n = 10_000_000
+   x = torch.randn(n, device='cuda')
+   w = torch.randn(n, device='cuda')
+   b = torch.randn(n, device='cuda')
+
+   # Fused (Triton)
+   out_fused = torch.empty_like(x)
+   grid = lambda meta: (triton.cdiv(n, meta['BLOCK']),)
+   fused_mul_add_relu_kernel[grid](x, w, b, out_fused, n, BLOCK=1024)
+
+   # Unfused (PyTorch)
+   out_unfused = torch.relu(x * w + b)
+
+   assert torch.allclose(out_fused, out_unfused, atol=1e-5)
+
+   # Benchmark
+   torch.cuda.synchronize()
+   start = time.time()
+   for _ in range(1000):
+       fused_mul_add_relu_kernel[grid](x, w, b, out_fused, n, BLOCK=1024)
+   torch.cuda.synchronize()
+   fused_time = (time.time() - start) / 1000
+
+   start = time.time()
+   for _ in range(1000):
+       out_unfused = torch.relu(x * w + b)
+   torch.cuda.synchronize()
+   unfused_time = (time.time() - start) / 1000
+
+   print(f"Fused (Triton):    {fused_time*1000:.3f} ms")
+   print(f"Unfused (PyTorch): {unfused_time*1000:.3f} ms")
+   print(f"Speedup:           {unfused_time/fused_time:.2f}x")
+   #+end_src
+
+   *CUDA Rust (cutile-rs)*
+
+   #+begin_src rust
+   use cutile::prelude::*;
+   use std::time::Instant;
+
+   #[cutile::module]
+   mod kernel {
+       use cutile::core::*;
+
+       #[cutile::entry()]
+       fn fused_mul_add_relu<const B: i32>(
+           out: &mut Tensor<f32, { [B] }>,
+           x: &Tensor<f32, { [-1] }>,
+           w: &Tensor<f32, { [-1] }>,
+           b: &Tensor<f32, { [-1] }>,
+       ) {
+           let tx = x.load_like(out);
+           let tw = w.load_like(out);
+           let tb = b.load_like(out);
+           let zero = broadcast_scalar(0.0f32, out.shape());
+           // Fused: multiply + add + ReLU in a single SRAM pass
+           let result = maximum(tx * tw + tb, zero);
+           out.store(result);
+       }
+   }
+
+   fn main() -> Result<(), Box<dyn std::error::Error>> {
+       let n = 10_000_000usize;
+       let mut x = api::randn::<f32>(&[n], 0.0, 1.0, None).sync()?;
+       let mut w = api::randn::<f32>(&[n], 0.0, 1.0, None).sync()?;
+       let mut b = api::randn::<f32>(&[n], 0.0, 1.0, None).sync()?;
+       let mut out = api::zeros::<f32>(&[n]).partition([1024]);
+
+       // Warm up
+       (out, x, w, b) = kernel::fused_mul_add_relu(out, x, w, b).sync()?;
+
+       // Benchmark fused kernel
+       let start = Instant::now();
+       for _ in 0..1000 {
+           (out, x, w, b) = kernel::fused_mul_add_relu(out, x, w, b).sync()?;
+       }
+       let fused_ms = start.elapsed().as_secs_f64() * 1000.0 / 1000.0;
+
+       let h_out = out.unpartition().to_host_vec().sync()?;
+       println!("Fused (cutile-rs): {fused_ms:.3} ms (out[0] = {:.4})", h_out[0]);
+       Ok(())
+   }
+   #+end_src
+
+3. Measure how JAX's XLA compiler automatically fuses operations. Compare a chain of operations with and without jit.
+
+   *PyTorch*
+
+   #+begin_src python
+   import torch
+   import time
+
+   def chain_ops(x):
+       x = x * 2.0
+       x = x + 1.0
+       x = torch.clamp(x, min=0.0)  # ReLU
+       x = x / x.sum()
+       return x
+
+   device = "cuda" if torch.cuda.is_available() else "cpu"
+   chain_compiled = torch.compile(chain_ops)
+   x = torch.randn(10000, 1000, device=device)
+
+   # Warm up
+   _ = chain_compiled(x)
+   if device == "cuda":
+       torch.cuda.synchronize()
+
+   # Eager (each op is a separate kernel launch)
+   start = time.time()
+   for _ in range(100):
+       y = chain_ops(x)
+   if device == "cuda":
+       torch.cuda.synchronize()
+   eager_time = (time.time() - start) / 100
+
+   # Compiled (TorchInductor fuses operations)
+   start = time.time()
+   for _ in range(100):
+       y = chain_compiled(x)
+   if device == "cuda":
+       torch.cuda.synchronize()
+   compiled_time = (time.time() - start) / 100
+
+   print(f"Eager:    {eager_time*1000:.2f} ms")
+   print(f"Compiled: {compiled_time*1000:.2f} ms")
+   print(f"Speedup:  {eager_time/compiled_time:.1f}x (compiler fuses the 4 operations)")
+   #+end_src
+
+   *JAX*
+
+   #+begin_src python
+   import jax
+   import jax.numpy as jnp
+   import time
+
+   def chain_ops(x):
+       x = x * 2.0
+       x = x + 1.0
+       x = jnp.maximum(x, 0.0)  # ReLU
+       x = x / jnp.sum(x)
+       return x
+
+   chain_jit = jax.jit(chain_ops)
+   x = jax.random.normal(jax.random.PRNGKey(0), (10000, 1000))
+
+   # Warm up
+   _ = chain_jit(x)
+   jax.block_until_ready(_)
+
+   # Eager (each op is a separate kernel launch)
+   start = time.time()
+   for _ in range(100):
+       y = chain_ops(x)
+   jax.block_until_ready(y)
+   eager_time = (time.time() - start) / 100
+
+   # JIT (XLA fuses operations)
+   start = time.time()
+   for _ in range(100):
+       y = chain_jit(x)
+   jax.block_until_ready(y)
+   jit_time = (time.time() - start) / 100
+
+   print(f"Eager: {eager_time*1000:.2f} ms")
+   print(f"JIT:   {jit_time*1000:.2f} ms")
+   print(f"Speedup: {eager_time/jit_time:.1f}x (XLA fuses the 4 operations into 1 kernel)")
+   #+end_src
+
+   *Jacobi (Rust)*
+
+   #+begin_src rust
+   use jacobi::prelude::*;
+   use std::time::Instant;
+
+   fn chain_ops(x: Tensor) -> Tensor {
+       let x = (&x * 2.0 + 1.0).relu();
+       &x / &x.sum()
+   }
+
+   fn main() -> Result<()> {
+       manual_seed(0);
+       let x = Tensor::randn(&[10_000, 1_000]);
+       let chain_jit = jit(chain_ops);
+
+       // Warm up compiled XLA executable
+       let _ = chain_jit.call(x.clone())?.check()?;
+
+       // Step-by-step materialised ops (separate kernel launches)
+       let start = Instant::now();
+       let mut y = x.clone();
+       for _ in 0..100 {
+           let a = &x * 2.0;
+           a.check()?;
+           let b = &a + 1.0;
+           b.check()?;
+           let c = b.relu();
+           c.check()?;
+           y = &c / &c.sum();
+           y.check()?;
+       }
+       let eager_ms = start.elapsed().as_secs_f64() * 1000.0 / 100.0;
+
+       // JIT (XLA fuses all 4 operations into a single kernel)
+       let start = Instant::now();
+       for _ in 0..100 {
+           y = chain_jit.call(x.clone())?;
+       }
+       y.check()?;
+       let jit_ms = start.elapsed().as_secs_f64() * 1000.0 / 100.0;
+
+       println!("Unfused: {eager_ms:.2} ms");
+       println!("JIT:     {jit_ms:.2} ms");
+       println!("Speedup: {:.1}x (XLA fuses the 4 operations into 1 kernel)", eager_ms / jit_ms);
+       Ok(())
+   }
+   #+end_src

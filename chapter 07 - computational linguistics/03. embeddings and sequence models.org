@@ -1,0 +1,969 @@
+* Embeddings and Sequence Models
+:PROPERTIES:
+:CUSTOM_ID: embeddings-and-sequence-models
+:END:
+/Word embeddings compress sparse, symbolic text into dense vector spaces where semantic similarity becomes geometric proximity. This file covers Word2Vec (CBOW, Skip-gram), GloVe, FastText, RNNs, LSTMs, GRUs, seq2seq with attention, and the encoder-decoder paradigm, the progression from bag-of-words to contextual representations./
+
+- In file 01, we introduced the distributional hypothesis: words that appear in similar contexts tend to have similar meanings. In file 02, we represented text using sparse, hand-crafted features like TF-IDF vectors. These vectors live in very high-dimensional spaces (one dimension per vocabulary word) and are mostly zeros. *Word embeddings* compress this information into dense, low-dimensional vectors that capture semantic relationships, and they are learned directly from data.
+
+- *Word2Vec* (Mikolov et al., 2013) learns word embeddings by training a shallow neural network on a simple prediction task. There are two architectures.
+
+- The *Continuous Bag of Words (CBOW)* model predicts a target word from its surrounding context words. Given a window of context words (e.g., "the cat ___ on the"), the model averages their embedding vectors and passes the result through a linear layer to predict the missing word ("sat"). The training objective maximises:
+
+\[P(w_t \mid w_{t-k}, \ldots, w_{t-1}, w_{t+1}, \ldots, w_{t+k})\]
+
+- The *Skip-gram* model does the reverse: given a target word, predict the surrounding context words. For the target word "sat", the model tries to predict "the", "cat", "on", "the" in separate predictions. The objective maximises:
+
+\[P(w_{t+j} \mid w_t) \quad \text{for each } j \in [-k, k], \; j \neq 0\]
+
+[[../images/word2vec_architectures.svg]]
+
+- Skip-gram tends to work better for rare words because each word generates multiple training examples (one per context position). CBOW is faster and slightly better for frequent words because it averages over multiple context signals.
+
+- Training on the full vocabulary is expensive because the softmax denominator sums over all \(V\) words. *Negative sampling* approximates this by turning the problem into binary classification: distinguish the true context word (positive sample) from randomly sampled noise words (negative samples). Instead of computing the full softmax, the model only updates embeddings for the target, the true context word, and a handful of negatives:
+
+\[\mathcal{L} = \log \sigma(v_{w_O}^T v_{w_I}) + \sum_{i=1}^{k} \mathbb{E}_{w_i \sim P_n} [\log \sigma(-v_{w_i}^T v_{w_I})]\]
+
+- Here \(v_{w_I}\) is the input word embedding, \(v_{w_O}\) is the output (context) word embedding, and \(P_n\) is the noise distribution, typically the unigram frequency raised to the 3/4 power (which downweights very frequent words like "the").
+
+- Why does this simple objective produce meaningful embeddings? Levy and Goldberg (2014) showed that skip-gram with negative sampling is implicitly factorising a *shifted pointwise mutual information (PMI)* matrix. At convergence, the dot product of two word vectors approximates:
+
+\[v_w^T v_c \approx \text{PMI}(w, c) - \log k\]
+
+- where \(\text{PMI}(w, c) = \log \frac{P(w, c)}{P(w) P(c)}\) measures how much more likely words \(w\) and \(c\) co-occur than expected by chance (chapter 05 information theory), and \(k\) is the number of negative samples. Words that co-occur much more than chance have high PMI and therefore high dot product (similar embeddings). Words that co-occur less than expected have negative PMI and dissimilar embeddings. This reveals that Word2Vec is doing the same thing as classical distributional semantics methods like latent semantic analysis (SVD on co-occurrence matrices), but in a more scalable, online fashion.
+
+- The most surprising property of Word2Vec embeddings is that they capture *analogies* through vector arithmetic. The vector \(v_{\text{king}} - v_{\text{man}} + v_{\text{woman}}\) is closest to \(v_{\text{queen}}\). This works because the embedding space encodes semantic relationships as approximately linear directions: the "royalty" direction is roughly \(v_{\text{king}} - v_{\text{man}}\), and adding it to \(v_{\text{woman}}\) lands near \(v_{\text{queen}}\). This connects to the linear algebra of chapter 01: semantic relationships are vector translations.
+
+- *GloVe* (Global Vectors for Word Representation, Pennington et al., 2014) takes a different approach. Instead of learning from local context windows one at a time, it builds a global word co-occurrence matrix \(X\) where \(X_{ij}\) counts how often word \(j\) appears in the context of word \(i\) across the entire corpus. The model then learns embeddings whose dot product approximates the log co-occurrence:
+
+\[w_i^T \tilde{w}_j + b_i + \tilde{b}_j = \log X_{ij}\]
+
+- The loss function weights each pair by a capping function \(f(X_{ij})\) that prevents very frequent co-occurrences from dominating:
+
+\[\mathcal{L} = \sum_{i,j=1}^{V} f(X_{ij}) \left(w_i^T \tilde{w}_j + b_i + \tilde{b}_j - \log X_{ij}\right)^2\]
+
+- GloVe combines the benefits of global matrix factorisation (like latent semantic analysis) with the local context learning of Word2Vec. In practice, GloVe and Word2Vec produce embeddings of similar quality.
+
+- *FastText* (Bojanowski et al., 2017) extends skip-gram by representing each word as a bag of character n-grams. The word "where" with \(n = 3\) becomes: "<wh", "whe", "her", "ere", "re>", plus the whole-word token "". The word's embedding is the sum of all its n-gram embeddings.
+
+- This has a crucial advantage: FastText can produce embeddings for words it has never seen during training. The word "whereabouts" shares n-grams with "where", so its embedding will be reasonable even if "whereabouts" never appeared in the training data. This is especially useful for morphologically rich languages (file 01) where words have many inflected forms.
+
+- *Embedding evaluation* typically uses two types of benchmarks. *Analogy tasks* test whether \(v_a - v_b + v_c \approx v_d\) (e.g., "Paris" \(-\) "France" \(+\) "Italy" \(\approx\) "Rome"). *Similarity benchmarks* compare the cosine similarity (chapter 01) between word pairs to human judgements. Common datasets include WordSim-353, SimLex-999, and the Google analogy test set. A practical caveat: embeddings that excel at analogies may not be best for downstream tasks like sentiment classification. The best evaluation is often the task itself.
+
+- In chapter 06, we introduced RNNs, LSTMs, and GRUs as architectures for sequential data. Here we focus on how they are applied to language tasks specifically.
+
+- A *language model RNN* reads tokens one at a time and predicts the next token at each step. The hidden state \(h_t\) compresses the entire history \(w_1, \ldots, w_t\) into a fixed-size vector, and a linear layer plus softmax maps \(h_t\) to a distribution over the vocabulary. Training uses cross-entropy loss against the true next token, which is identical to minimising perplexity (file 02). The key limitation: the fixed-size hidden state must encode everything about the history, and information from early tokens gets progressively overwritten.
+
+- *Bidirectional RNNs* process the sequence in both directions: one RNN reads left-to-right, another reads right-to-left. At each position \(t\), the forward hidden state \(\overrightarrow{h}_t\) and backward hidden state \(\overleftarrow{h}_t\) are concatenated to form a context-aware representation \(h_t = [\overrightarrow{h}_t ; \overleftarrow{h}_t]\). This gives the model access to both past and future context, which is powerful for tasks like POS tagging and NER (file 02) where a word's label depends on words both before and after it. Bidirectional RNNs cannot be used for language modelling because you cannot peek at future tokens when predicting them.
+
+[[../images/bidirectional_rnn.svg]]
+
+- *Deep stacked RNNs* place multiple RNN layers on top of each other. The hidden states of layer \(l\) at all time steps become the input sequence for layer \(l + 1\). Stacking 2-4 layers typically improves performance by building hierarchical representations, similar to how deeper CNNs build feature hierarchies (chapter 06). Beyond 4 layers, vanishing gradients and overfitting become problems unless residual connections are added between layers.
+
+- The *sequence-to-sequence (seq2seq)* architecture (Sutskever et al., 2014) maps a variable-length input sequence to a variable-length output sequence. It consists of an *encoder* RNN that reads the input and compresses it into a context vector (the final hidden state), and a *decoder* RNN that generates the output one token at a time, conditioned on this context vector.
+
+[[../images/seq2seq_architecture.svg]]
+
+- Seq2seq was the breakthrough architecture for machine translation. The encoder reads a French sentence, the decoder produces the English translation. The decoder starts with a special start-of-sequence token and generates tokens autoregressively until it produces an end-of-sequence token. A practical trick: reversing the input sequence (feeding "chat le" instead of "le chat") improved results because it placed the first input word closer to the first output word in the computation graph, shortening the gradient path.
+
+- The bottleneck problem: the entire input must be compressed into a single fixed-size vector. For long sentences, this vector cannot capture all the information, and performance degrades. This motivated *attention mechanisms*.
+
+- Chapter 06 introduced the modern Q, K, V formulation of attention. The original attention mechanisms for NLP were formulated differently, as alignment models between encoder and decoder states.
+
+- *Bahdanau attention* (additive attention, Bahdanau et al., 2015) computes an alignment score between the decoder hidden state \(s_t\) and each encoder hidden state \(h_i\) using a learned feed-forward network:
+
+\[e_{ti} = v^T \tanh(W_s s_{t-1} + W_h h_i)\]
+
+- The scores are normalised to attention weights via softmax, and the context vector is a weighted sum of encoder states:
+
+\[\alpha_{ti} = \frac{\exp(e_{ti})}{\sum_j \exp(e_{tj})}, \quad c_t = \sum_i \alpha_{ti} h_i\]
+
+- The decoder then uses both \(s_{t-1}\) and \(c_t\) to produce the next output. The key insight: instead of one fixed context vector for the entire sentence, each decoder step gets a different weighted combination of encoder states, allowing the model to "look back" at the relevant parts of the input.
+
+- *Luong attention* (multiplicative attention, Luong et al., 2015) simplifies the score computation. The *dot* variant uses \(e_{ti} = s_t^T h_i\). The *general* variant uses \(e_{ti} = s_t^T W h_i\). These are faster than Bahdanau's additive score because they use matrix multiplication instead of a feed-forward network. Luong attention also computes the context vector from the current decoder state \(s_t\) (rather than \(s_{t-1}\)), which gives it access to more information but makes the computation slightly different.
+
+[[../images/attention_alignment.svg]]
+
+- Attention weights are often visualised as heatmaps showing which input tokens the decoder focuses on when producing each output token. In translation, these heatmaps roughly trace the word alignment between source and target languages, with the diagonal pattern broken by reordering (e.g., adjective-noun order differs between French and English).
+
+- At inference time, the decoder must choose a token at each step. *Greedy decoding* picks the highest-probability token at each position, but this can lead to suboptimal sequences: a locally good choice may force the model into a globally bad sentence. *Beam search* maintains the top \(k\) (the beam width) partial sequences at each step, expanding each by all possible next tokens and keeping the best \(k\) overall.
+
+- With beam width \(k = 1\), beam search reduces to greedy decoding. Typical values are \(k = 4\) to \(k = 10\). Larger beams find better sequences but are proportionally slower. Beam search also needs *length normalisation* to avoid favouring shorter sequences, which naturally have higher total probability because they multiply fewer terms. The normalised score is:
+
+\[\text{score}(y) = \frac{1}{|y|^\alpha} \sum_{t=1}^{|y|} \log P(y_t \mid y_{<t})\]
+
+- where \(|y|\) is the sequence length and \(\alpha\) (typically 0.6-0.7) controls the strength of the length penalty. With \(\alpha = 0\), there is no length normalisation. With \(\alpha = 1\), the score is the per-token log-probability (geometric mean). The intermediate value balances between favouring concise outputs and not truncating too early.
+
+- While RNNs process text sequentially, *1D CNNs* process it in parallel by sliding filters across the token sequence. Each filter detects a local pattern (an n-gram feature).
+
+- *TextCNN* (Kim, 2014) applies multiple 1D convolutional filters of different widths (e.g., 3, 4, 5 tokens) to the input embedding matrix. Each filter produces a feature map, and *max-over-time pooling* takes the single maximum value from each feature map, capturing whether the pattern was detected anywhere in the text regardless of position. The pooled features from all filters are concatenated and passed to a classifier.
+
+[[../images/textcnn_architecture.svg]]
+
+- TextCNN is fast and surprisingly effective for text classification tasks like sentiment analysis. It captures local n-gram patterns but cannot model long-range dependencies: a filter of width 5 only sees 5 consecutive tokens. *Dilated causal convolutions* address this by inserting gaps (dilations) between filter elements. Stacking layers with exponentially increasing dilation rates (1, 2, 4, 8, ...) grows the receptive field exponentially without increasing parameters, allowing the model to capture dependencies across hundreds of tokens.
+
+- All the embeddings discussed so far (Word2Vec, GloVe, FastText) produce a single vector per word type regardless of context. "Bank" gets the same embedding whether it means a financial institution or a river bank. This is a fundamental limitation that *contextual embeddings* address.
+
+- *ELMo* (Embeddings from Language Models, Peters et al., 2018) produces contextual word representations by running a deep bidirectional LSTM language model on the input text. The forward LSTM predicts the next word at each position; a separate backward LSTM predicts the previous word. Both are trained as language models on large corpora.
+
+- At each position \(k\), ELMo combines the hidden states from all \(L\) layers using task-specific learned weights:
+
+\[\text{ELMo}_k = \gamma \sum_{j=0}^{L} s_j \, h_{k,j}\]
+
+- Here \(h_{k,j}\) is the hidden state at position \(k\) and layer \(j\) (layer 0 is the raw token embedding), \(s_j\) are softmax-normalised scalar weights, and \(\gamma\) is a task-specific scaling factor. Different layers capture different information: lower layers capture syntax (POS tags, word morphology), upper layers capture semantics (word sense, semantic role). By mixing all layers with learned weights, ELMo embeddings adapt to diverse downstream tasks.
+
+- ELMo marked the beginning of the *pre-train then fine-tune* paradigm: train a large language model on massive unlabelled text, then use its representations for downstream tasks. ELMo specifically uses the pre-trained representations as fixed or lightly tuned features that are concatenated with task-specific inputs. BERT and GPT (file 04) push this further by fine-tuning the entire model end-to-end, which proves dramatically more effective.
+
+- The progression from Word2Vec to ELMo illustrates a recurring theme in NLP: moving from static to dynamic representations, from local to global context, and from shallow to deep models. Each step trades computational cost for richer representations. Transformers (file 04) complete this progression by replacing recurrence entirely with attention, enabling both deep contextualisation and parallel computation.
+
+** Coding Tasks (use CoLab or notebook)
+:PROPERTIES:
+:CUSTOM_ID: coding-tasks-use-colab-or-notebook
+:END:
+1. Implement Word2Vec skip-gram with negative sampling from scratch. Train on a small corpus and visualise the learned embeddings using PCA.
+
+   *PyTorch*
+
+   #+begin_src python
+   import torch
+   import torch.nn.functional as F
+   import matplotlib.pyplot as plt
+
+   # Small corpus
+   corpus = """the king ruled the kingdom . the queen ruled the kingdom .
+   the prince is the son of the king . the princess is the daughter of the queen .
+   a man worked in the castle . a woman worked in the castle .
+   the king and queen lived in the castle . the prince and princess played outside .""".lower().split()
+
+   vocab = sorted(set(corpus))
+   word2idx = {w: i for i, w in enumerate(vocab)}
+   idx2word = {i: w for w, i in word2idx.items()}
+   V = len(vocab)
+
+   # Generate skip-gram pairs with window size 2
+   window = 2
+   pairs = []
+   for i, word in enumerate(corpus):
+       for j in range(max(0, i - window), min(len(corpus), i + window + 1)):
+           if i != j:
+               pairs.append((word2idx[word], word2idx[corpus[j]]))
+
+   pairs = torch.tensor(pairs, dtype=torch.long)
+   print(f"Vocabulary: {V} words, Training pairs: {len(pairs)}")
+
+   # Model parameters
+   torch.manual_seed(42)
+   embed_dim = 16
+   W_in = (torch.randn(V, embed_dim) * 0.1).requires_grad_()
+   W_out = (torch.randn(V, embed_dim) * 0.1).requires_grad_()
+
+   def neg_sampling_loss(target, context, neg_ids):
+       v_in = W_in[target]      # (embed_dim,)
+       v_out = W_out[context]   # (embed_dim,)
+       v_neg = W_out[neg_ids]   # (k, embed_dim)
+
+       pos_loss = -F.logsigmoid(torch.dot(v_in, v_out))
+       neg_loss = -F.logsigmoid(-(v_neg @ v_in)).sum()
+       return pos_loss + neg_loss
+
+   # Training loop
+   num_neg = 5
+   lr = 0.05
+   opt = torch.optim.SGD([W_in, W_out], lr=lr)
+
+   for epoch in range(50):
+       total_loss = 0.0
+       for i in range(len(pairs)):
+           neg_ids = torch.randint(0, V, (num_neg,))
+           opt.zero_grad()
+           loss = neg_sampling_loss(pairs[i, 0], pairs[i, 1], neg_ids)
+           loss.backward()
+           opt.step()
+           total_loss += loss.item()
+       if (epoch + 1) % 10 == 0:
+           print(f"Epoch {epoch + 1}: avg loss = {total_loss / len(pairs):.4f}")
+
+   # Visualise with PCA (chapter 01)
+   with torch.no_grad():
+       centered = W_in - W_in.mean(dim=0, keepdim=True)
+       _, _, Vt = torch.linalg.svd(centered, full_matrices=False)
+       coords = (centered @ Vt[:2].T).numpy()
+
+   plt.figure(figsize=(10, 8))
+   for i, word in idx2word.items():
+       plt.scatter(coords[i, 0], coords[i, 1], c='#3498db', s=40)
+       plt.annotate(word, (coords[i, 0] + 0.02, coords[i, 1] + 0.02), fontsize=9)
+   plt.title("Word2Vec Skip-gram Embeddings (PCA projection)")
+   plt.grid(alpha=0.3); plt.show()
+   #+end_src
+
+   *JAX*
+
+   #+begin_src python
+   import jax
+   import jax.numpy as jnp
+   import matplotlib.pyplot as plt
+
+   # Small corpus
+   corpus = """the king ruled the kingdom . the queen ruled the kingdom .
+   the prince is the son of the king . the princess is the daughter of the queen .
+   a man worked in the castle . a woman worked in the castle .
+   the king and queen lived in the castle . the prince and princess played outside .""".lower().split()
+
+   vocab = sorted(set(corpus))
+   word2idx = {w: i for i, w in enumerate(vocab)}
+   idx2word = {i: w for w, i in word2idx.items()}
+   V = len(vocab)
+
+   # Generate skip-gram pairs with window size 2
+   window = 2
+   pairs = []
+   for i, word in enumerate(corpus):
+       for j in range(max(0, i - window), min(len(corpus), i + window + 1)):
+           if i != j:
+               pairs.append((word2idx[word], word2idx[corpus[j]]))
+
+   pairs = jnp.array(pairs)
+   print(f"Vocabulary: {V} words, Training pairs: {len(pairs)}")
+
+   # Model parameters
+   embed_dim = 16
+   key = jax.random.PRNGKey(42)
+   k1, k2 = jax.random.split(key)
+   W_in = jax.random.normal(k1, (V, embed_dim)) * 0.1    # input embeddings
+   W_out = jax.random.normal(k2, (V, embed_dim)) * 0.1   # output embeddings
+
+   # Negative sampling loss for one pair
+   def neg_sampling_loss(W_in, W_out, target, context, neg_ids):
+       v_in = W_in[target]      # (embed_dim,)
+       v_out = W_out[context]   # (embed_dim,)
+       v_neg = W_out[neg_ids]   # (k, embed_dim)
+
+       pos_loss = -jax.nn.log_sigmoid(jnp.dot(v_in, v_out))
+       neg_loss = -jnp.sum(jax.nn.log_sigmoid(-v_neg @ v_in))
+       return pos_loss + neg_loss
+
+   # Training loop
+   num_neg = 5
+   lr = 0.05
+
+   @jax.jit
+   def train_step(W_in, W_out, target, context, neg_ids):
+       loss, (g_in, g_out) = jax.value_and_grad(neg_sampling_loss, argnums=(0, 1))(
+           W_in, W_out, target, context, neg_ids)
+       return loss, W_in - lr * g_in, W_out - lr * g_out
+
+   key = jax.random.PRNGKey(0)
+   for epoch in range(50):
+       total_loss = 0.0
+       for i in range(len(pairs)):
+           key, subkey = jax.random.split(key)
+           neg_ids = jax.random.randint(subkey, (num_neg,), 0, V)
+           loss, W_in, W_out = train_step(W_in, W_out, pairs[i, 0], pairs[i, 1], neg_ids)
+           total_loss += loss
+       if (epoch + 1) % 10 == 0:
+           print(f"Epoch {epoch+1}: avg loss = {total_loss / len(pairs):.4f}")
+
+   # Visualise with PCA (chapter 01)
+   embeddings = W_in
+   mean = embeddings.mean(axis=0)
+   centered = embeddings - mean
+   U, S, Vt = jnp.linalg.svd(centered, full_matrices=False)
+   coords = centered @ Vt[:2].T  # project onto top 2 PCs
+
+   plt.figure(figsize=(10, 8))
+   for i, word in idx2word.items():
+       plt.scatter(coords[i, 0], coords[i, 1], c='#3498db', s=40)
+       plt.annotate(word, (coords[i, 0] + 0.02, coords[i, 1] + 0.02), fontsize=9)
+   plt.title("Word2Vec Skip-gram Embeddings (PCA projection)")
+   plt.grid(alpha=0.3); plt.show()
+   #+end_src
+
+   *Jacobi (Rust)*
+
+   #+begin_src rust
+   use std::collections::{BTreeSet, HashMap};
+
+   use jacobi::io::plot::Figure;
+   use jacobi::prelude::*;
+
+   #[module]
+   struct Word2Vec {
+       w_in: Tensor,
+       w_out: Tensor,
+   }
+
+   impl Word2Vec {
+       fn new(vocab_size: usize, embed_dim: usize) -> Self {
+           Self {
+               w_in: Tensor::randn(&[vocab_size, embed_dim]) * 0.1,
+               w_out: Tensor::randn(&[vocab_size, embed_dim]) * 0.1,
+           }
+       }
+
+       fn neg_sampling_loss(&self, target: &Tensor, context: &Tensor, neg_ids: &Tensor) -> Tensor {
+           let v_in = self.w_in.take(target).squeeze(0);
+           let v_out = self.w_out.take(context).squeeze(0);
+           let v_neg = self.w_out.take(neg_ids);
+
+           let pos_loss = -nn::log_sigmoid(&v_in.dot(&v_out));
+           let neg_loss = -nn::log_sigmoid(&(-v_neg.matmul(&v_in))).sum();
+           pos_loss + neg_loss
+       }
+   }
+
+   fn main() -> Result<()> {
+       manual_seed(42);
+       let corpus: Vec<&str> = "the king ruled the kingdom . the queen ruled the kingdom . \
+           the prince is the son of the king . the princess is the daughter of the queen . \
+           a man worked in the castle . a woman worked in the castle . \
+           the king and queen lived in the castle . the prince and princess played outside ."
+           .split_whitespace()
+           .collect();
+
+       let vocab: Vec<&str> = corpus.iter().copied().collect::<BTreeSet<_>>().into_iter().collect();
+       let word2idx: HashMap<&str, i32> = vocab.iter().enumerate().map(|(i, &w)| (w, i as i32)).collect();
+       let v = vocab.len();
+
+       let (mut targets, mut contexts) = (Vec::new(), Vec::new());
+       for i in 0..corpus.len() {
+           for j in i.saturating_sub(2)..(i + 3).min(corpus.len()) {
+               if i != j {
+                   targets.push(word2idx[corpus[i]]);
+                   contexts.push(word2idx[corpus[j]]);
+               }
+           }
+       }
+       let n_pairs = targets.len();
+       println!("Vocabulary: {v} words, Training pairs: {n_pairs}");
+
+       let t_all = Tensor::from_i32(&targets, &[n_pairs, 1]);
+       let c_all = Tensor::from_i32(&contexts, &[n_pairs, 1]);
+       let mut model = Word2Vec::new(v, 16);
+       let mut opt = Sgd::new(&model, 0.05);
+
+       // Compile an entire epoch of skip-gram negative sampling into one XLA scan
+       let train_epoch = jit(move |(model, opt): (Word2Vec, Sgd<Word2Vec>)| {
+           let ((m, o), losses) =
+               scan(&(t_all.clone(), c_all.clone()), (model, opt), |(mut m, mut o), (t, c)| {
+                   let neg = Tensor::randint(0, v as i64, &[5]);
+                   let (loss, grads) = value_and_grad(|p| p.neg_sampling_loss(&t, &c, &neg), &m);
+                   o.step(&mut m, &grads);
+                   ((m, o), loss)
+               });
+           (m, o, losses.mean())
+       });
+
+       for epoch in 1..=50 {
+           let avg_loss;
+           (model, opt, avg_loss) = train_epoch.call((model, opt))?;
+           if epoch % 10 == 0 {
+               println!("Epoch {epoch}: avg loss = {:.4}", avg_loss.item()?);
+           }
+       }
+
+       // Visualise with PCA
+       let centered = &model.w_in - model.w_in.mean_axis(0).unsqueeze(0);
+       let (_, _, vt) = centered.svd();
+       let coords = centered.matmul(&vt.slice_axis(0, 0, 2).transpose());
+       let x = coords.slice_axis(1, 0, 1).squeeze(1);
+       let y = coords.slice_axis(1, 1, 2).squeeze(1);
+
+       Figure::new()
+           .title("Word2Vec Skip-gram Embeddings (PCA projection)")
+           .xlabel("PC1")
+           .ylabel("PC2")
+           .scatter(&x, &y, Some("words"))?
+           .save_svg("word2vec_pca.svg")?;
+       Ok(())
+   }
+   #+end_src
+
+2. Build a character-level RNN language model that learns to generate text from a small training string.
+
+   *PyTorch*
+
+   #+begin_src python
+   import torch
+   import torch.nn.functional as F
+
+   # Tiny training text
+   text = "to be or not to be that is the question "
+   chars = sorted(set(text))
+   char2idx = {c: i for i, c in enumerate(chars)}
+   idx2char = {i: c for c, i in char2idx.items()}
+   V = len(chars)
+   data = torch.tensor([char2idx[c] for c in text], dtype=torch.long)
+
+   # RNN parameters
+   torch.manual_seed(0)
+   hidden_dim = 64
+   Wx = (torch.randn(V, hidden_dim) * 0.1).requires_grad_()
+   Wh = (torch.randn(hidden_dim, hidden_dim) * 0.05).requires_grad_()
+   bh = torch.zeros(hidden_dim, requires_grad=True)
+   Wy = (torch.randn(hidden_dim, V) * 0.1).requires_grad_()
+   by = torch.zeros(V, requires_grad=True)
+   params = [Wx, Wh, bh, Wy, by]
+
+   def rnn_step(h, x_idx):
+       x = F.one_hot(x_idx, num_classes=V).float()
+       h = torch.tanh(x @ Wx + h @ Wh + bh)
+       logits = h @ Wy + by
+       return h, logits
+
+   def loss_fn(inputs, targets):
+       h = torch.zeros(hidden_dim)
+       logits_list = []
+       for t in range(len(inputs)):
+           h, logits = rnn_step(h, inputs[t])
+           logits_list.append(logits)
+       return F.cross_entropy(torch.stack(logits_list), targets)
+
+   # Training
+   inputs = data[:-1]
+   targets = data[1:]
+   opt = torch.optim.SGD(params, lr=0.01)
+
+   for step in range(500):
+       opt.zero_grad()
+       loss = loss_fn(inputs, targets)
+       loss.backward()
+       opt.step()
+       if (step + 1) % 100 == 0:
+           print(f"Step {step + 1}: loss = {loss.item():.4f}")
+
+   # Generate text
+   @torch.no_grad()
+   def generate(seed_char, length=60):
+       h = torch.zeros(hidden_dim)
+       idx = torch.tensor(char2idx[seed_char], dtype=torch.long)
+       result = [seed_char]
+       for _ in range(length):
+           h, logits = rnn_step(h, idx)
+           probs = F.softmax(logits, dim=-1)
+           idx = torch.multinomial(probs, num_samples=1).squeeze(0)
+           result.append(idx2char[idx.item()])
+       return ''.join(result)
+
+   torch.manual_seed(42)
+   print(f"\nGenerated: {generate('t')}")
+   #+end_src
+
+   *JAX*
+
+   #+begin_src python
+   import jax
+   import jax.numpy as jnp
+
+   # Tiny training text
+   text = "to be or not to be that is the question "
+   chars = sorted(set(text))
+   char2idx = {c: i for i, c in enumerate(chars)}
+   idx2char = {i: c for c, i in char2idx.items()}
+   V = len(chars)
+   data = jnp.array([char2idx[c] for c in text])
+
+   # RNN parameters
+   hidden_dim = 64
+   key = jax.random.PRNGKey(0)
+   k1, k2, k3, k4, k5 = jax.random.split(key, 5)
+
+   params = {
+       'Wx': jax.random.normal(k1, (V, hidden_dim)) * 0.1,
+       'Wh': jax.random.normal(k2, (hidden_dim, hidden_dim)) * 0.05,
+       'bh': jnp.zeros(hidden_dim),
+       'Wy': jax.random.normal(k3, (hidden_dim, V)) * 0.1,
+       'by': jnp.zeros(V),
+   }
+
+   def rnn_step(params, h, x_idx):
+       x = jnp.eye(V)[x_idx]  # one-hot
+       h = jnp.tanh(x @ params['Wx'] + h @ params['Wh'] + params['bh'])
+       logits = h @ params['Wy'] + params['by']
+       return h, logits
+
+   def loss_fn(params, inputs, targets):
+       h = jnp.zeros(hidden_dim)
+       total_loss = 0.0
+       for t in range(len(inputs)):
+           h, logits = rnn_step(params, h, inputs[t])
+           log_probs = jax.nn.log_softmax(logits)
+           total_loss -= log_probs[targets[t]]
+       return total_loss / len(inputs)
+
+   grad_fn = jax.jit(jax.grad(loss_fn))
+
+   # Training
+   inputs = data[:-1]
+   targets = data[1:]
+   lr = 0.01
+
+   for step in range(500):
+       grads = grad_fn(params, inputs, targets)
+       params = {k: params[k] - lr * grads[k] for k in params}
+       if (step + 1) % 100 == 0:
+           l = loss_fn(params, inputs, targets)
+           print(f"Step {step+1}: loss = {l:.4f}")
+
+   # Generate text
+   def generate(params, seed_char, length=60):
+       h = jnp.zeros(hidden_dim)
+       idx = char2idx[seed_char]
+       result = [seed_char]
+       key = jax.random.PRNGKey(42)
+       for _ in range(length):
+           h, logits = rnn_step(params, h, idx)
+           key, subkey = jax.random.split(key)
+           idx = jax.random.categorical(subkey, logits)
+           result.append(idx2char[int(idx)])
+       return ''.join(result)
+
+   print(f"\nGenerated: {generate(params, 't')}")
+   #+end_src
+
+   *Jacobi (Rust)*
+
+   #+begin_src rust
+   use std::collections::{BTreeSet, HashMap};
+
+   use jacobi::prelude::*;
+
+   #[module]
+   struct CharRnn {
+       wx: Tensor,
+       wh: Tensor,
+       bh: Tensor,
+       wy: Tensor,
+       by: Tensor,
+       hidden_dim: usize,
+   }
+
+   impl CharRnn {
+       fn new(vocab_size: usize, hidden_dim: usize) -> Self {
+           Self {
+               wx: Tensor::randn(&[vocab_size, hidden_dim]) * 0.1,
+               wh: Tensor::randn(&[hidden_dim, hidden_dim]) * 0.05,
+               bh: Tensor::zeros(&[hidden_dim]),
+               wy: Tensor::randn(&[hidden_dim, vocab_size]) * 0.1,
+               by: Tensor::zeros(&[vocab_size]),
+               hidden_dim,
+           }
+       }
+
+       fn step(&self, h: &Tensor, x_oh: &Tensor) -> (Tensor, Tensor) {
+           let h_next = (x_oh.matmul(&self.wx) + h.matmul(&self.wh) + &self.bh).tanh();
+           let logits = h_next.matmul(&self.wy) + &self.by;
+           (h_next, logits)
+       }
+
+       fn loss(&self, inputs_oh: &Tensor, targets: &Tensor) -> Tensor {
+           let h0 = Tensor::zeros(&[self.hidden_dim]);
+           let (_, logits) = scan(inputs_oh, h0, |h, x_t| self.step(&h, &x_t));
+           nn::cross_entropy(&logits, targets)
+       }
+   }
+
+   fn main() -> Result<()> {
+       manual_seed(0);
+       let text = "to be or not to be that is the question ";
+       let chars: Vec<char> = text.chars().collect::<BTreeSet<_>>().into_iter().collect();
+       let char2idx: HashMap<char, i32> = chars
+           .iter()
+           .enumerate()
+           .map(|(i, &c)| (c, i as i32))
+           .collect();
+       let v = chars.len();
+       let data: Vec<i32> = text.chars().map(|c| char2idx[&c]).collect();
+
+       let inputs_oh = Tensor::from_i32(&data[..data.len() - 1], &[data.len() - 1]).one_hot(v);
+       let targets = Tensor::from_i32(&data[1..], &[data.len() - 1]);
+
+       let mut model = CharRnn::new(v, 64);
+       let mut opt = Sgd::new(&model, 0.01);
+
+       let train_step = jit(move |(mut m, mut o): (CharRnn, Sgd<CharRnn>)| {
+           let (loss, grads) = value_and_grad(|p| p.loss(&inputs_oh, &targets), &m);
+           o.step(&mut m, &grads);
+           (m, o, loss)
+       });
+
+       for step in 1..=500 {
+           let loss;
+           (model, opt, loss) = train_step.call((model, opt))?;
+           if step % 100 == 0 {
+               println!("Step {step}: loss = {:.4}", loss.item()?);
+           }
+       }
+
+       // Generate text
+       manual_seed(42);
+       let mut h = Tensor::zeros(&[model.hidden_dim]);
+       let mut idx = char2idx[&'t'];
+       let mut result = String::from("t");
+       for _ in 0..60 {
+           let x_oh = Tensor::from_i32(&[idx], &[1]).one_hot(v).squeeze(0);
+           let logits;
+           (h, logits) = model.step(&h, &x_oh);
+           idx = logits.sample().item_i32()?;
+           result.push(chars[idx as usize]);
+       }
+       println!("\nGenerated: {result}");
+       Ok(())
+   }
+   #+end_src
+
+3. Implement a toy seq2seq model with Bahdanau attention for sequence reversal. Visualise the attention alignment matrix.
+
+   *PyTorch*
+
+   #+begin_src python
+   import torch
+   import torch.nn.functional as F
+   import matplotlib.pyplot as plt
+
+   # Task: reverse a sequence of digits (e.g., [3, 1, 4] -> [4, 1, 3])
+   vocab_size = 10  # digits 0-9
+   SOS, EOS = 10, 11
+   total_vocab = 12
+   embed_dim, hidden_dim = 16, 32
+   max_len = 5
+
+   torch.manual_seed(42)
+   embed = (torch.randn(total_vocab, embed_dim) * 0.1).requires_grad_()
+   enc_Wx = (torch.randn(embed_dim, hidden_dim) * 0.1).requires_grad_()
+   enc_Wh = (torch.randn(hidden_dim, hidden_dim) * 0.05).requires_grad_()
+   dec_Wx = (torch.randn(embed_dim, hidden_dim) * 0.1).requires_grad_()
+   dec_Wh = (torch.randn(hidden_dim, hidden_dim) * 0.05).requires_grad_()
+   # Bahdanau attention
+   Ws = (torch.randn(hidden_dim, hidden_dim) * 0.1).requires_grad_()
+   Wh_att = (torch.randn(hidden_dim, hidden_dim) * 0.1).requires_grad_()
+   v_att = (torch.randn(hidden_dim) * 0.1).requires_grad_()
+   # Output projection (from hidden + context to vocab)
+   Wo = (torch.randn(hidden_dim * 2, total_vocab) * 0.1).requires_grad_()
+   params = [embed, enc_Wx, enc_Wh, dec_Wx, dec_Wh, Ws, Wh_att, v_att, Wo]
+
+   def encode(seq):
+       """Encode input sequence, return all hidden states."""
+       h = torch.zeros(hidden_dim)
+       states = []
+       for t in range(len(seq)):
+           x = embed[seq[t]]
+           h = torch.tanh(x @ enc_Wx + h @ enc_Wh)
+           states.append(h)
+       return torch.stack(states), h
+
+   def bahdanau_attention(dec_state, enc_states):
+       """Compute Bahdanau attention weights and context vector."""
+       scores = torch.tanh(enc_states @ Wh_att + dec_state @ Ws)
+       e = scores @ v_att  # (src_len,)
+       alpha = F.softmax(e, dim=-1)
+       context = alpha @ enc_states
+       return context, alpha
+
+   def decode_step(dec_h, prev_token, enc_states):
+       x = embed[prev_token]
+       dec_h = torch.tanh(x @ dec_Wx + dec_h @ dec_Wh)
+       context, alpha = bahdanau_attention(dec_h, enc_states)
+       combined = torch.cat([dec_h, context])
+       logits = combined @ Wo
+       return dec_h, logits, alpha
+
+   def seq2seq_loss(src, tgt):
+       enc_states, dec_h = encode(src)
+       logits_list = []
+       prev_token = SOS
+       for t in range(len(tgt)):
+           dec_h, logits, _ = decode_step(dec_h, prev_token, enc_states)
+           logits_list.append(logits)
+           prev_token = tgt[t]
+       return F.cross_entropy(torch.stack(logits_list), tgt)
+
+   # Generate training data: reverse sequences
+   torch.manual_seed(0)
+   train_srcs, train_tgts = [], []
+   for _ in range(200):
+       length = torch.randint(3, max_len + 1, ()).item()
+       seq = torch.randint(0, vocab_size, (length,))
+       train_srcs.append(seq)
+       train_tgts.append(torch.flip(seq, dims=[0]))
+
+   # Training
+   opt = torch.optim.SGD(params, lr=0.01)
+   for epoch in range(100):
+       total_loss = 0.0
+       for src, tgt in zip(train_srcs, train_tgts):
+           opt.zero_grad()
+           loss = seq2seq_loss(src, tgt)
+           loss.backward()
+           opt.step()
+           total_loss += loss.item()
+       if (epoch + 1) % 20 == 0:
+           print(f"Epoch {epoch + 1}: avg loss = {total_loss / len(train_srcs):.4f}")
+
+   # Visualise attention for one example
+   test_src = torch.tensor([3, 1, 4, 1, 5])
+   test_tgt = torch.flip(test_src, dims=[0])
+
+   with torch.no_grad():
+       enc_states, dec_h = encode(test_src)
+       attentions = []
+       prev_token = SOS
+       for t in range(len(test_tgt)):
+           dec_h, _, alpha = decode_step(dec_h, prev_token, enc_states)
+           attentions.append(alpha)
+           prev_token = test_tgt[t]
+       att_matrix = torch.stack(attentions).numpy()
+
+   fig, ax = plt.subplots(figsize=(6, 5))
+   im = ax.imshow(att_matrix, cmap='Blues')
+   ax.set_xlabel("Source position"); ax.set_ylabel("Target position")
+   src_labels = [str(int(x)) for x in test_src]
+   tgt_labels = [str(int(x)) for x in test_tgt]
+   ax.set_xticks(range(len(src_labels))); ax.set_xticklabels(src_labels)
+   ax.set_yticks(range(len(tgt_labels))); ax.set_yticklabels(tgt_labels)
+   for i in range(len(tgt_labels)):
+       for j in range(len(src_labels)):
+           ax.text(j, i, f"{att_matrix[i, j]:.2f}", ha='center', va='center', fontsize=9)
+   ax.set_title("Bahdanau Attention Alignment (sequence reversal)")
+   plt.colorbar(im); plt.tight_layout(); plt.show()
+   #+end_src
+
+   *JAX*
+
+   #+begin_src python
+   import jax
+   import jax.numpy as jnp
+   import matplotlib.pyplot as plt
+
+   # Task: reverse a sequence of digits (e.g., [3, 1, 4] -> [4, 1, 3])
+   vocab_size = 10  # digits 0-9
+   SOS, EOS = 10, 11  # special tokens
+   total_vocab = 12
+   embed_dim, hidden_dim = 16, 32
+   max_len = 5
+
+   key = jax.random.PRNGKey(42)
+   keys = jax.random.split(key, 8)
+
+   params = {
+       'embed': jax.random.normal(keys[0], (total_vocab, embed_dim)) * 0.1,
+       'enc_Wx': jax.random.normal(keys[1], (embed_dim, hidden_dim)) * 0.1,
+       'enc_Wh': jax.random.normal(keys[2], (hidden_dim, hidden_dim)) * 0.05,
+       'dec_Wx': jax.random.normal(keys[3], (embed_dim, hidden_dim)) * 0.1,
+       'dec_Wh': jax.random.normal(keys[4], (hidden_dim, hidden_dim)) * 0.05,
+       # Bahdanau attention
+       'Ws': jax.random.normal(keys[5], (hidden_dim, hidden_dim)) * 0.1,
+       'Wh_att': jax.random.normal(keys[6], (hidden_dim, hidden_dim)) * 0.1,
+       'v_att': jax.random.normal(keys[7], (hidden_dim,)) * 0.1,
+       # Output projection (from hidden + context to vocab)
+       'Wo': jax.random.normal(keys[0], (hidden_dim * 2, total_vocab)) * 0.1,
+   }
+
+   def encode(params, seq):
+       """Encode input sequence, return all hidden states."""
+       h = jnp.zeros(hidden_dim)
+       states = []
+       for t in range(len(seq)):
+           x = params['embed'][seq[t]]
+           h = jnp.tanh(x @ params['enc_Wx'] + h @ params['enc_Wh'])
+           states.append(h)
+       return jnp.stack(states), h
+
+   def bahdanau_attention(params, dec_state, enc_states):
+       """Compute Bahdanau attention weights and context vector."""
+       scores = jnp.tanh(enc_states @ params['Wh_att'] + dec_state @ params['Ws'])
+       e = scores @ params['v_att']  # (src_len,)
+       alpha = jax.nn.softmax(e)
+       context = alpha @ enc_states
+       return context, alpha
+
+   def decode_step(params, dec_h, prev_token, enc_states):
+       x = params['embed'][prev_token]
+       dec_h = jnp.tanh(x @ params['dec_Wx'] + dec_h @ params['dec_Wh'])
+       context, alpha = bahdanau_attention(params, dec_h, enc_states)
+       combined = jnp.concatenate([dec_h, context])
+       logits = combined @ params['Wo']
+       return dec_h, logits, alpha
+
+   def seq2seq_loss(params, src, tgt):
+       enc_states, enc_final = encode(params, src)
+       dec_h = enc_final
+       loss = 0.0
+       prev_token = SOS
+       for t in range(len(tgt)):
+           dec_h, logits, _ = decode_step(params, dec_h, prev_token, enc_states)
+           log_probs = jax.nn.log_softmax(logits)
+           loss -= log_probs[tgt[t]]
+           prev_token = tgt[t]
+       return loss / len(tgt)
+
+   # Generate training data: reverse sequences
+   key = jax.random.PRNGKey(0)
+   train_srcs, train_tgts = [], []
+   for _ in range(200):
+       key, subkey = jax.random.split(key)
+       length = jax.random.randint(subkey, (), 3, max_len + 1)
+       key, subkey = jax.random.split(key)
+       seq = jax.random.randint(subkey, (int(length),), 0, vocab_size)
+       train_srcs.append(seq)
+       train_tgts.append(seq[::-1])  # reverse
+
+   # Training
+   grad_fn = jax.grad(seq2seq_loss)
+   lr = 0.01
+
+   for epoch in range(100):
+       total_loss = 0.0
+       for src, tgt in zip(train_srcs, train_tgts):
+           grads = grad_fn(params, src, tgt)
+           params = {k: params[k] - lr * grads[k] for k in params}
+           total_loss += seq2seq_loss(params, src, tgt)
+       if (epoch + 1) % 20 == 0:
+           print(f"Epoch {epoch+1}: avg loss = {total_loss / len(train_srcs):.4f}")
+
+   # Visualise attention for one example
+   test_src = jnp.array([3, 1, 4, 1, 5])
+   test_tgt = test_src[::-1]
+
+   enc_states, enc_final = encode(params, test_src)
+   dec_h = enc_final
+   attentions = []
+   prev_token = SOS
+   for t in range(len(test_tgt)):
+       dec_h, logits, alpha = decode_step(params, dec_h, prev_token, enc_states)
+       attentions.append(alpha)
+       prev_token = test_tgt[t]
+
+   att_matrix = jnp.stack(attentions)
+   fig, ax = plt.subplots(figsize=(6, 5))
+   im = ax.imshow(att_matrix, cmap='Blues')
+   ax.set_xlabel("Source position"); ax.set_ylabel("Target position")
+   src_labels = [str(int(x)) for x in test_src]
+   tgt_labels = [str(int(x)) for x in test_tgt]
+   ax.set_xticks(range(len(src_labels))); ax.set_xticklabels(src_labels)
+   ax.set_yticks(range(len(tgt_labels))); ax.set_yticklabels(tgt_labels)
+   for i in range(len(tgt_labels)):
+       for j in range(len(src_labels)):
+           ax.text(j, i, f"{att_matrix[i,j]:.2f}", ha='center', va='center', fontsize=9)
+   ax.set_title("Bahdanau Attention Alignment (sequence reversal)")
+   plt.colorbar(im); plt.tight_layout(); plt.show()
+   #+end_src
+
+   *Jacobi (Rust)*
+
+   #+begin_src rust
+   use jacobi::io::plot::Figure;
+   use jacobi::prelude::*;
+
+   const SOS: i32 = 10;
+
+   #[module]
+   struct Seq2Seq {
+       embed: Embedding,
+       enc_wx: Tensor,
+       enc_wh: Tensor,
+       dec_wx: Tensor,
+       dec_wh: Tensor,
+       ws: Tensor,
+       wh_att: Tensor,
+       v_att: Tensor,
+       wo: Tensor,
+       hidden_dim: usize,
+   }
+
+   impl Seq2Seq {
+       fn new(total_vocab: usize, embed_dim: usize, hidden_dim: usize) -> Self {
+           Self {
+               embed: Embedding::new(total_vocab, embed_dim),
+               enc_wx: Tensor::randn(&[embed_dim, hidden_dim]) * 0.1,
+               enc_wh: Tensor::randn(&[hidden_dim, hidden_dim]) * 0.05,
+               dec_wx: Tensor::randn(&[embed_dim, hidden_dim]) * 0.1,
+               dec_wh: Tensor::randn(&[hidden_dim, hidden_dim]) * 0.05,
+               ws: Tensor::randn(&[hidden_dim, hidden_dim]) * 0.1,
+               wh_att: Tensor::randn(&[hidden_dim, hidden_dim]) * 0.1,
+               v_att: Tensor::randn(&[hidden_dim]) * 0.1,
+               wo: Tensor::randn(&[hidden_dim * 2, total_vocab]) * 0.1,
+               hidden_dim,
+           }
+       }
+
+       fn encode(&self, src: &Tensor) -> (Tensor, Tensor) {
+           let xs = self.embed.forward(src);
+           let h0 = Tensor::zeros(&[self.hidden_dim]);
+           let (final_h, states) = scan(&xs, h0, |h, x| {
+               let h_next = (x.matmul(&self.enc_wx) + h.matmul(&self.enc_wh)).tanh();
+               (h_next.clone(), h_next)
+           });
+           (states, final_h)
+       }
+
+       fn bahdanau_attention(&self, dec_state: &Tensor, enc_states: &Tensor) -> (Tensor, Tensor) {
+           let scores = (enc_states.matmul(&self.wh_att)
+               + dec_state.matmul(&self.ws).unsqueeze(0))
+           .tanh();
+           let alpha = scores.matmul(&self.v_att).softmax();
+           let context = alpha.matmul(enc_states);
+           (context, alpha)
+       }
+
+       fn decode_all(&self, src: &Tensor, dec_in: &Tensor) -> (Tensor, Tensor) {
+           let (enc_states, dec_h0) = self.encode(src);
+           let xs = self.embed.forward(dec_in);
+           let (_, (logits, alphas)) = scan(&xs, dec_h0, |h, x| {
+               let h_next = (x.matmul(&self.dec_wx) + h.matmul(&self.dec_wh)).tanh();
+               let (context, alpha) = self.bahdanau_attention(&h_next, &enc_states);
+               let logits = Tensor::concat(&[&h_next, &context], 0).matmul(&self.wo);
+               (h_next, (logits, alpha))
+           });
+           (logits, alphas)
+       }
+   }
+
+   fn main() -> Result<()> {
+       manual_seed(42);
+       let mut model = Seq2Seq::new(12, 16, 32);
+       let mut opt = Sgd::new(&model, 0.01);
+
+       // Generate 200 fixed-length reversal examples as batched tensors
+       let srcs = Tensor::randint(0, 10, &[200, 5]);
+       let tgts = srcs.reverse(&[1]);
+       let sos = Tensor::full(&[200, 1], SOS as f64, Dtype::I32);
+       let dec_ins = Tensor::concat(&[&sos, &tgts.slice_axis(1, 0, 4)], 1);
+
+       // Compile each epoch to a single XLA scan over all 200 examples
+       let train_epoch = jit(move |(model, opt): (Seq2Seq, Sgd<Seq2Seq>)| {
+           let ((m, o), losses) = scan(
+               &(srcs.clone(), dec_ins.clone(), tgts.clone()),
+               (model, opt),
+               |(mut m, mut o), (s, di, t)| {
+                   let (loss, grads) = value_and_grad(
+                       |p| nn::cross_entropy(&p.decode_all(&s, &di).0, &t),
+                       &m,
+                   );
+                   o.step(&mut m, &grads);
+                   ((m, o), loss)
+               },
+           );
+           (m, o, losses.mean())
+       });
+
+       for epoch in 1..=100 {
+           let avg_loss;
+           (model, opt, avg_loss) = train_epoch.call((model, opt))?;
+           if epoch % 20 == 0 {
+               println!("Epoch {epoch}: avg loss = {:.4}", avg_loss.item()?);
+           }
+       }
+
+       // Visualise attention alignment on [3, 1, 4, 1, 5] -> [5, 1, 4, 1, 3]
+       let test_src = Tensor::from_i32(&[3, 1, 4, 1, 5], &[5]);
+       let test_dec_in = Tensor::from_i32(&[SOS, 5, 1, 4, 1], &[5]);
+       let (_, att_matrix) = model.decode_all(&test_src, &test_dec_in);
+
+       Figure::new()
+           .title("Bahdanau Attention Alignment (sequence reversal)")
+           .imshow(&att_matrix)?
+           .save_svg("bahdanau_attention.svg")?;
+       Ok(())
+   }
+   #+end_src
